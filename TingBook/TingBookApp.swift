@@ -177,9 +177,9 @@ struct PlayerView: View {
                         .font(.caption).foregroundStyle(.white.opacity(0.6))
                 }
                 HStack(spacing: 56) {
-                    Button { player.prev() } label: { Image(systemName: "backward.fill").font(.title).foregroundStyle(.white).frame(width:64,height:64) }.buttonStyle(.glass)
-                    Button { player.toggle() } label: { Image(systemName: player.playing ? "pause.fill" : "play.fill").font(.system(size: 40)).foregroundStyle(.white).frame(width:84,height:84) }.buttonStyle(.glassProminent)
-                    Button { player.next() } label: { Image(systemName: "forward.fill").font(.title).foregroundStyle(.white).frame(width:64,height:64) }.buttonStyle(.glass)
+                    Button { player.prev() } label: { Image(systemName: "backward.fill").font(.title).foregroundStyle(.white).frame(width:64,height:64) }
+                    Button { player.toggle() } label: { Image(systemName: player.playing ? "pause.fill" : "play.fill").font(.system(size: 40)).foregroundStyle(.white).frame(width:84,height:84) }
+                    Button { player.next() } label: { Image(systemName: "forward.fill").font(.title).foregroundStyle(.white).frame(width:64,height:64) }
                 }
                 HStack { Image(systemName: "speaker.fill"); Slider(value: .constant(0.5)).tint(.white); Image(systemName: "speaker.wave.3.fill") }
                     .foregroundStyle(.white.opacity(0.7))
