@@ -1,0 +1,20 @@
+name: TingBook
+options: {bundleIdPrefix: com.tingbook}
+targets:
+  TingBook:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources: [TingBook]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tingbook.app
+        INFOPLIST_KEY_UILaunchStoryboardName: ""
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        GENERATE_INFOPLIST_FILE: YES
+        TARGETED_DEVICE_FAMILY: "1"
+    info:
+      path: TingBook/Info.plist
+      properties:
+        UIBackgroundModes: [audio]
+        NSAppTransportSecurity: {NSAllowsArbitraryLoads: true}
