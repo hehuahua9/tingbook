@@ -26,7 +26,7 @@ struct Book: Identifiable, Hashable, Codable {
         count = try c.decodeIfPresent(Int.self, forKey: .count) ?? 0
     }
 }
-struct Chapter: Identifiable, Hashable { let id: Int; let title: String }
+struct Chapter: Identifiable, Hashable { let id: Int; let title: String; var duration: Double = 0 }
 struct HistoryItem: Identifiable, Codable {
     var id: String { book.id }
     let book: Book
@@ -56,7 +56,7 @@ func fetchChapters(_ bookId: String) async -> [Chapter] {
     guard let (data, _) = try? await URLSession.shared.data(for: req),
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let list = obj["chapters"] as? [[String: Any]] else { return [] }
-    return list.map { Chapter(id: $0["index"] as? Int ?? 0, title: $0["title"] as? String ?? "") }
+    return list.map { Chapter(id: $0["index"] as? Int ?? 0, title: $0["title"] as? String ?? "", duration: ($0["duration"] as? NSNumber)?.doubleValue ?? 0) }
 }
 func fetchPlayURL(bookId: String, chapterId: Int) async -> String? {
     var req = apiRequest("/listening-api/play")
@@ -363,7 +363,10 @@ final class Player: ObservableObject {
         var info: [String: Any] = [MPMediaItemPropertyTitle: title,
                                    MPMediaItemPropertyArtist: book.title,
                                    MPNowPlayingInfoPropertyPlaybackRate: playing ? Double(rate) : 0.0]
-        if let t = av?.currentItem?.duration.seconds, t.isFinite { info[MPMediaItemPropertyPlaybackDuration] = t }
+        let itemDur = av?.currentItem?.duration.seconds ?? 0
+        let chDur = chapters.indices.contains(index) ? chapters[index].duration : 0
+        let dur = (itemDur.isFinite && itemDur > 0) ? itemDur : chDur
+        if dur > 0 { info[MPMediaItemPropertyPlaybackDuration] = dur; if duration == 0 { duration = dur } }
         if let t = av?.currentTime().seconds, t.isFinite { info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = t }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         if let url = URL(string: book.cover), !book.cover.isEmpty {
