@@ -130,7 +130,7 @@ struct ContentView: View {
 }
 
 struct RootView: View {
-    @ObservedObject var player: Player
+    @StateObject var player = Player()
     @State var showPlayer = false
     var body: some View {
         TabView {
