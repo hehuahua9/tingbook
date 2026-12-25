@@ -18,6 +18,7 @@ targets:
       path: TingBook/Info.plist
       properties:
         UIBackgroundModes: [audio]
+        CADisableMinimumFrameDurationOnPhone: true
         CFBundleDisplayName: "听书"
         CFBundleName: "听书"
         NSAppTransportSecurity: {NSAllowsArbitraryLoads: true}
