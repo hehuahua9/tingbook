@@ -1,4 +1,5 @@
 import WidgetKit
+import ActivityKit
 import SwiftUI
 import UIKit
 
@@ -228,9 +229,139 @@ struct TingBookWidget: Widget {
     }
 }
 
+// MARK: - 实时活动（灵动岛 + 锁屏卡片）
+// 证书重签后点系统「正在播放」灵动岛无法跳回 App；自有活动点按走
+// widgetURL（tingbook://player）打开听书播放页。黑白灰配色，不用蓝色/紫色。
+// 封面有 URL 异步加载，失败/无 URL 用耳机图标占位；进度播放时由系统按
+// 起止时间自动推进，暂停时静态显示。
+
+struct TingBookLiveActivity: Widget {
+    var body: some WidgetConfiguration {
+        ActivityConfiguration(for: TingBookActivityAttributes.self) { context in
+            // 锁屏卡片
+            HStack(spacing: 12) {
+                cover(context.state.coverURL, size: 52)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(context.state.bookTitle)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(chapterText(context.state))
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.7))
+                        .lineLimit(1)
+                    progress(context.state)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .padding(14)
+            .activityBackgroundTint(Color(white: 0.08))
+            .activitySystemActionForegroundColor(.white)
+            .widgetURL(URL(string: "tingbook://player"))
+        } dynamicIsland: { context in
+            DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) {
+                    cover(context.state.coverURL, size: 44)
+                }
+                DynamicIslandExpandedRegion(.center) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(context.state.bookTitle)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Text(chapterText(context.state))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.7))
+                            .lineLimit(1)
+                    }
+                }
+                DynamicIslandExpandedRegion(.trailing) {
+                    Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                DynamicIslandExpandedRegion(.bottom) {
+                    progress(context.state)
+                }
+            } compactLeading: {
+                cover(context.state.coverURL, size: 22)
+            } compactTrailing: {
+                Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+            } minimal: {
+                Image(systemName: context.state.isPlaying ? "waveform" : "headphones")
+                    .foregroundStyle(.white)
+            }
+            .widgetURL(URL(string: "tingbook://player"))
+            .keylineTint(.white)
+        }
+    }
+
+    @ViewBuilder
+    private func cover(_ urlString: String, size: CGFloat) -> some View {
+        if let url = URL(string: urlString),
+           url.scheme == "http" || url.scheme == "https" {
+            AsyncImage(url: url) { phase in
+                if let image = phase.image {
+                    image.resizable().scaledToFill()
+                } else {
+                    coverPlaceholder(size: size)
+                }
+            }
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: size * 0.18, style: .continuous))
+        } else {
+            coverPlaceholder(size: size)
+        }
+    }
+
+    private func coverPlaceholder(size: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: size * 0.18, style: .continuous)
+            .fill(Color.white.opacity(0.14))
+            .frame(width: size, height: size)
+            .overlay {
+                Image(systemName: "headphones")
+                    .font(.system(size: size * 0.44, weight: .light))
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+    }
+
+    @ViewBuilder
+    private func progress(_ state: TingBookActivityAttributes.ContentState) -> some View {
+        if state.isPlaying, let start = state.startDate, let end = state.endDate, end > start {
+            // 系统按起止时间自动走进度，App 不需要每秒更新活动
+            ProgressView(timerInterval: start...end, countsDown: false) {
+                EmptyView()
+            } currentValueLabel: {
+                EmptyView()
+            }
+            .progressViewStyle(.linear)
+            .tint(.white)
+        } else if state.duration > 0 {
+            ProgressView(value: min(max(state.current, 0), state.duration),
+                         total: state.duration)
+                .progressViewStyle(.linear)
+                .tint(.white)
+        }
+    }
+
+    private func chapterText(_ state: TingBookActivityAttributes.ContentState) -> String {
+        let ep = state.episode > 0 ? "第 \(state.episode) 集" : ""
+        if ep.isEmpty { return state.chapterTitle }
+        if state.chapterTitle.isEmpty { return ep }
+        if state.chapterTitle.contains(ep) { return state.chapterTitle }
+        return "\(ep) · \(state.chapterTitle)"
+    }
+}
+
 @main
 struct TingBookWidgetBundle: WidgetBundle {
     var body: some Widget {
         TingBookWidget()
+        TingBookLiveActivity()
     }
 }
