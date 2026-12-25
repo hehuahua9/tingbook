@@ -67,6 +67,22 @@ func currentSourceKind() -> SourceKind {
 /// 当前已导入源是否已生效
 func sourceIsActive() -> Bool { currentSourceKind() != .none }
 
+/// 书源列表条目：可导入多个源并存，点选任意一个切换为当前生效源。
+struct SourceItem: Codable, Identifiable, Equatable {
+    var id: String
+    var name: String
+    var content: String
+    var importedAt: Date
+    var kind: SourceKind { sourceKind(of: content) }
+    var kindLabel: String {
+        switch kind {
+        case .tingyou: return "听友FM"
+        case .yuetingba: return "悦听吧"
+        case .none: return "暂不支持"
+        }
+    }
+}
+
 // MARK: - 悦听吧（yuetingba.cn）解析
 // 搜索/榜单/详情均为服务端渲染 HTML；播放走 /api/app/docs-listen/{章节GUID}/audio-url，
 // 返回纯文本签名 mp3 直链（约 10 分钟过期，每次播放现请求，不缓存直链）。无需登录。
@@ -336,10 +352,63 @@ final class Store: ObservableObject {
     @Published var sourceContent: String = UserDefaults.standard.string(forKey: "sourceContent") ?? "" {
         didSet { UserDefaults.standard.set(sourceContent, forKey: "sourceContent") }
     }
+    /// 多源管理：源列表 + 当前源 id。sourceName/sourceContent 是当前源的镜像，
+    /// 既有推荐重载/播放守卫/currentSourceKind 全部读镜像，切换时同步更新。
+    @Published var sources: [SourceItem] = [] { didSet { save(sources, "sources") } }
+    @Published var currentSourceId: String = UserDefaults.standard.string(forKey: "currentSourceId") ?? "" {
+        didSet { UserDefaults.standard.set(currentSourceId, forKey: "currentSourceId") }
+    }
+    var currentSource: SourceItem? { sources.first { $0.id == currentSourceId } }
     /// 已导入源类型与是否已生效（听友FM/悦听吧才生效，未导入/其他源为 none/false）
-    var sourceKind: SourceKind { currentSourceKind() }
+    var sourceKind: SourceKind { currentSource?.kind ?? .none }
     var sourceActive: Bool { sourceKind != .none }
+    /// 把当前源同步到镜像（无当前源/不支持时清空镜像，回到未导入状态）
+    func syncCurrentMirror() {
+        if let cur = currentSource, cur.kind != .none {
+            sourceName = cur.name
+            sourceContent = cur.content
+        } else {
+            sourceName = "未导入源"
+            sourceContent = ""
+        }
+    }
+    /// 点选切换当前源；不支持的源不能生效，返回 false
+    @discardableResult
+    func activateSource(id: String) -> Bool {
+        guard let item = sources.first(where: { $0.id == id }), item.kind != .none else { return false }
+        currentSourceId = id
+        syncCurrentMirror()
+        return true
+    }
+    /// 导入新源进列表并设为当前生效源；同内容或同名重复导入时更新已有条目，不重复堆积
+    func addSource(name: String, content: String) -> String {
+        if let i = sources.firstIndex(where: { $0.content == content || $0.name == name }) {
+            sources[i].name = name
+            sources[i].content = content
+            sources[i].importedAt = Date()
+            let item = sources.remove(at: i)
+            sources.insert(item, at: 0)
+            activateSource(id: item.id)
+            return "导入成功：\(name)，已更新并生效（共 \(sources.count) 个源）"
+        }
+        let item = SourceItem(id: UUID().uuidString, name: name, content: content, importedAt: Date())
+        sources.insert(item, at: 0)
+        activateSource(id: item.id)
+        return "导入成功：\(name)，已生效（共 \(sources.count) 个源）"
+    }
+    /// 删除单个源；删的是当前源则变为未导入状态（Root 监听后停播、推荐页空状态）
+    func deleteSource(id: String) {
+        let wasCurrent = (id == currentSourceId)
+        sources.removeAll { $0.id == id }
+        if wasCurrent {
+            currentSourceId = ""
+            syncCurrentMirror()
+        }
+    }
+    /// 清除全部书源
     func clearSource() {
+        sources = []
+        currentSourceId = ""
         sourceName = "未导入源"
         sourceContent = ""
     }
@@ -356,6 +425,35 @@ final class Store: ObservableObject {
     @Published var totalSeconds: Double = UserDefaults.standard.double(forKey: "totalSeconds")
 
     init() {
+        // 多源迁移：旧版单源（sourceContent/sourceName）自动变成列表第一条并设为当前源，
+        // 老用户升级不丢源、不需重新导入；旧的不支持源也进列表（可删除），但不生效。
+        sources = load("sources")
+        if sources.isEmpty {
+            let legacyContent = UserDefaults.standard.string(forKey: "sourceContent") ?? ""
+            if !legacyContent.isEmpty {
+                let legacyName = UserDefaults.standard.string(forKey: "sourceName") ?? ""
+                let fallback = sourceKind(of: legacyContent) == .yuetingba ? "[听]悦听吧"
+                    : (sourceKind(of: legacyContent) == .tingyou ? "[听]听友FM" : "已导入源")
+                let item = SourceItem(id: UUID().uuidString,
+                                      name: (legacyName.isEmpty || legacyName == "未导入源") ? fallback : legacyName,
+                                      content: legacyContent, importedAt: Date())
+                sources = [item]
+                currentSourceId = item.kind == .none ? "" : item.id
+            }
+        }
+        if let cur = currentSource, cur.kind != .none {
+            sourceName = cur.name
+            sourceContent = cur.content
+        } else {
+            currentSourceId = ""
+            sourceName = "未导入源"
+            sourceContent = ""
+        }
+        // init 内赋值不触发 didSet，手动持久化迁移结果
+        save(sources, "sources")
+        UserDefaults.standard.set(currentSourceId, forKey: "currentSourceId")
+        UserDefaults.standard.set(sourceName, forKey: "sourceName")
+        UserDefaults.standard.set(sourceContent, forKey: "sourceContent")
         shelf = load("shelf")
         history = load("history")
         // 启动时按最近播放时间给书架排序，没听过的保持原顺序排后面
@@ -912,9 +1010,8 @@ func importSourceData(_ data: Data, filename: String, store: Store) -> String {
     }
 
     func save(_ name: String) -> String {
-        store.sourceName = name
-        store.sourceContent = trimmed
-        return "导入成功：\(name)，已生效"
+        // 进多源列表并设为当前生效源（重复导入更新已有条目）
+        store.addSource(name: name, content: trimmed)
     }
     // JSON 源（Legado 格式：对象或数组，含 bookSourceName）
     if let obj = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) {
@@ -1014,6 +1111,7 @@ struct SourceManageView: View {
     @State var urlText = ""
     @State var msg = ""
     @State var showMsg = false
+    @State var showClearConfirm = false
     @FocusState var focused: Bool
     func show(_ m: String) { msg = m; showMsg = true }
     var body: some View {
@@ -1028,19 +1126,70 @@ struct SourceManageView: View {
                         .foregroundStyle(store.sourceActive ? Color.primary : Color.secondary)
                 }
                 if !store.sourceActive {
-                    Text(store.sourceContent.isEmpty
+                    Text(store.sources.isEmpty
                          ? "尚未导入书源。导入书源后，推荐、搜索和播放才会生效。"
-                         : "该源暂不支持，目前支持听友FM源和悦听吧源，请清除后重新导入。")
+                         : "尚未选择生效源，点下方列表里的源即可切换生效。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                if !store.sourceContent.isEmpty {
-                    Button("清除已导入源", role: .destructive) {
-                        store.clearSource()
-                        show("已清除，书源已失效")
+            }
+            Section("书源列表（\(store.sources.count)）") {
+                if store.sources.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("暂无书源", systemImage: "doc.badge.plus")
+                            .foregroundStyle(.secondary)
+                        Text("用下方任意一种方式导入，听友FM和悦听吧源可同时保存，点选随时切换。")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                ForEach(store.sources) { item in
+                    Button {
+                        dismissKeyboard()
+                        if item.kind == .none {
+                            show("该源暂不支持，目前支持听友FM源和悦听吧源")
+                        } else if item.id != store.currentSourceId {
+                            store.activateSource(id: item.id)
+                            show("已切换到：\(item.name)，已生效")
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.name)
+                                    .foregroundStyle(Color.primary)
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Text(item.kindLabel)
+                                    Text(item.importedAt, style: .date)
+                                }
+                                .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if item.id == store.currentSourceId && store.sourceActive {
+                                Label("使用中", systemImage: "checkmark.circle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color.primary)
+                            } else if item.kind == .none {
+                                Text("暂不支持")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            } else {
+                                Text("点选切换")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .onDelete { offsets in
+                    // 先取 id 再删，避免边删边取下标错位；删当前源自动变为未导入
+                    let ids = offsets.map { store.sources[$0].id }
+                    ids.forEach { store.deleteSource(id: $0) }
+                }
+                if !store.sources.isEmpty {
+                    Text("点选源即可切换生效；左滑可删除单个源。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
-            Section("文件导入") {
+            Section("导入新源") {
                 Button {
                     dismissKeyboard()
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -1053,21 +1202,22 @@ struct SourceManageView: View {
                 }
                 Text("点上面按钮，在「文件」里选任意源文件（无扩展名、微信转存的也能选）。文件在微信里时，先存到「文件」App 再来选。")
                     .font(.caption).foregroundStyle(.secondary)
-            }
-            Section("粘贴导入") {
                 TextEditor(text: $pasteText).frame(height: 110).focused($focused)
                 Button("导入粘贴内容") {
                     dismissKeyboard()
                     show(importSourceData(Data(pasteText.utf8), filename: "粘贴源", store: store))
                 }.disabled(pasteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            Section("链接导入") {
                 TextField("https://…/source.json", text: $urlText)
                     .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .focused($focused).submitLabel(.go)
                     .onSubmit { Task { await importFromURL() } }
                 Button("从链接导入") { Task { await importFromURL() } }
                     .disabled(urlText.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            if !store.sources.isEmpty {
+                Section {
+                    Button("清除全部书源", role: .destructive) { showClearConfirm = true }
+                }
             }
         }
         .navigationTitle("书源管理")
@@ -1081,6 +1231,15 @@ struct SourceManageView: View {
         // 文件选择走 UIKit 文档选择器（SourceDocumentPicker），不再用 .fileImporter，
         // 避免与这里的 .alert 同层 presentation 冲突导致选择器弹不出/选不了文件。
         .alert(msg, isPresented: $showMsg) { Button("好", role: .cancel) {} }
+        .confirmationDialog("清除全部书源？", isPresented: $showClearConfirm, titleVisibility: .visible) {
+            Button("清除全部", role: .destructive) {
+                store.clearSource()
+                show("已清除全部书源，书源已失效")
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("源列表会被清空，推荐、搜索和播放将失效；书架、历史和下载记录保留。")
+        }
     }
     func importFromURL() async {
         dismissKeyboard()
@@ -2160,7 +2319,15 @@ struct RootView: View {
             if active {
                 player.restoreFromStore()
             } else {
-                // 清除源立即失效：停播、关播放页、隐藏迷你条
+                // 清除/删除当前源立即失效：停播、关播放页、隐藏迷你条
+                showPlayer = false
+                player.stopAndClear()
+            }
+        }
+        .onChange(of: store.sourceContent) { oldContent, newContent in
+            // 多源切换（生效源换成另一个源）：正在播放先停播并隐藏迷你条，避免串源；
+            // 首次导入时无播放内容不受影响，续播记录保留在书架/历史里。
+            if !oldContent.isEmpty, oldContent != newContent, player.hasContent {
                 showPlayer = false
                 player.stopAndClear()
             }
