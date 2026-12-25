@@ -606,7 +606,7 @@ struct RuleEngine {
         let finalUrl = response.url?.absoluteString ?? req.url?.absoluteString ?? base
         if let s = String(data: data, encoding: .utf8) { return (s, finalUrl) }
         let gb = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
-            CFStringEncodings.GB_18030_2000.rawValue))
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
         if let s = String(data: data, encoding: gb) { return (s, finalUrl) }
         return (String(decoding: data, as: UTF8.self), finalUrl)
     }
@@ -2130,25 +2130,25 @@ struct RecommendView: View {
                 if !categories.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(categories, id: \.0) { cat in
+                        ForEach(categories.indices, id: \.self) { i in
                             Button {
                                 searchFocused = false; dismissKeyboard()
-                                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { selectedCategory = cat.0 }
-                                Task { await loadCategory(cat.1) }
+                                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { selectedCategory = categories[i].0 }
+                                Task { await loadCategory(categories[i].1) }
                             } label: {
-                                Text(cat.0)
-                                    .font(.subheadline.weight(selectedCategory == cat.0 ? .semibold : .regular))
-                                    .foregroundStyle(selectedCategory == cat.0 ? TBStyle.onAccent : Color.primary)
+                                Text(categories[i].0)
+                                    .font(.subheadline.weight(selectedCategory == categories[i].0 ? .semibold : .regular))
+                                    .foregroundStyle(selectedCategory == categories[i].0 ? TBStyle.onAccent : Color.primary)
                                     .padding(.horizontal, 15).padding(.vertical, 8)
                                     .background {
-                                        if selectedCategory == cat.0 {
+                                        if selectedCategory == categories[i].0 {
                                             Capsule().fill(Color.primary)
                                                 .shadow(color: Color.black.opacity(0.16), radius: 7, y: 3)
                                         } else {
                                             Capsule().fill(Color(.secondarySystemFill))
                                         }
                                     }
-                                    .overlay(Capsule().stroke(Color.primary.opacity(selectedCategory == cat.0 ? 0 : 0.06), lineWidth: 0.7))
+                                    .overlay(Capsule().stroke(Color.primary.opacity(selectedCategory == categories[i].0 ? 0 : 0.06), lineWidth: 0.7))
                             }
                             .buttonStyle(PressScaleButtonStyle())
                         }
@@ -2294,12 +2294,12 @@ struct ChapterPickerView: View {
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(ranges, id: \.0) { r in
-                        Button("\(r.0 + 1)-\(r.1)") {
-                            jumpFocused = false; dismissKeyboard(); rangeStart = r.0
+                    ForEach(ranges.indices, id: \.self) { i in
+                        Button("\(ranges[i].0 + 1)-\(ranges[i].1)") {
+                            jumpFocused = false; dismissKeyboard(); rangeStart = ranges[i].0
                         }
                         .buttonStyle(.bordered)
-                        .tint(rangeStart == r.0 ? Color.primary : Color.secondary)
+                        .tint(rangeStart == ranges[i].0 ? Color.primary : Color.secondary)
                     }
                 }
             }
@@ -2533,7 +2533,7 @@ struct ShelfView: View {
                                             ZStack(alignment: .leading) {
                                                 Capsule().fill(Color.primary.opacity(0.10))
                                                 Capsule().fill(TBStyle.accent)
-                                                    .frame(width: geo.size.width * min(1, Double(last.chapterId) / Double(total)))
+                                                    .frame(width: geo.size.width * CGFloat(min(1, Double(last.chapterId) / Double(total))))
                                             }
                                         }
                                         .frame(height: 4)
@@ -2776,7 +2776,7 @@ struct MiniPlayerBar: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.12))
                 Capsule().fill(TBStyle.accent)
-                    .frame(width: geo.size.width * fraction)
+                    .frame(width: geo.size.width * CGFloat(fraction))
             }
         }
         .frame(height: 3)
@@ -2977,7 +2977,7 @@ struct PlayerView: View {
                         ZStack(alignment: .leading) {
                             Capsule().fill(.white.opacity(0.30)).frame(height: trackH)
                             Capsule().fill(.white)
-                                .frame(width: max(trackH, geo.size.width * frac), height: trackH)
+                                .frame(width: max(trackH, geo.size.width * CGFloat(frac)), height: trackH)
                         }
                         .frame(height: 32)
                         .contentShape(Rectangle())
@@ -2986,7 +2986,7 @@ struct PlayerView: View {
                             DragGesture(minimumDistance: 0)
                                 .onChanged { v in
                                     dragging = true
-                                    dragValue = min(max(v.location.x / max(geo.size.width, 1), 0), 1)
+                                    dragValue = min(max(Double(v.location.x / max(geo.size.width, 1)), 0), 1)
                                 }
                                 .onEnded { _ in
                                     player.seek(toFraction: dragValue)
