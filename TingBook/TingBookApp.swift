@@ -6,6 +6,7 @@ import MediaPlayer
 import UniformTypeIdentifiers
 import PhotosUI
 import ImageIO
+import JavaScriptCore
 
 @main struct TingBookApp: App { var body: some Scene { WindowGroup { RootView() } } }
 
@@ -17,9 +18,10 @@ struct Book: Identifiable, Hashable, Codable {
     let cover: String
     let author: String
     var count: Int = 0
-    enum CodingKeys: String, CodingKey { case id, title, cover, author, count }
-    init(id: String, title: String, cover: String, author: String, count: Int = 0) {
-        self.id = id; self.title = title; self.cover = cover; self.author = author; self.count = count
+    var intro: String = ""
+    enum CodingKeys: String, CodingKey { case id, title, cover, author, count, intro }
+    init(id: String, title: String, cover: String, author: String, count: Int = 0, intro: String = "") {
+        self.id = id; self.title = title; self.cover = cover; self.author = author; self.count = count; self.intro = intro
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -28,9 +30,10 @@ struct Book: Identifiable, Hashable, Codable {
         cover = try c.decodeIfPresent(String.self, forKey: .cover) ?? ""
         author = try c.decodeIfPresent(String.self, forKey: .author) ?? ""
         count = try c.decodeIfPresent(Int.self, forKey: .count) ?? 0
+        intro = try c.decodeIfPresent(String.self, forKey: .intro) ?? ""
     }
 }
-struct Chapter: Identifiable, Hashable { let id: Int; let title: String; var duration: Double = 0; var guid: String = "" }
+struct Chapter: Identifiable, Hashable { let id: Int; let title: String; var duration: Double = 0; var url: String = "" }
 struct HistoryItem: Identifiable, Codable {
     var id: String { book.id }
     let book: Book
@@ -43,29 +46,16 @@ func dismissKeyboard() {
     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
 }
 
-// MARK: - API helpers
-
-/// 支持的源类型。App 不自带源：只有导入并识别为听友FM源或悦听吧源后，
-/// 搜索/推荐/章节/播放才生效；未导入或导入其他源一律不请求接口。
-enum SourceKind { case none, tingyou, yuetingba }
-func sourceKind(of content: String) -> SourceKind {
-    let lower = content.lowercased()
-    if lower.contains("yuetingba") || lower.contains("docs-listen") || content.contains("悦听吧") {
-        return .yuetingba
-    }
-    if lower.contains("tingyoufm") || lower.contains("tingyou.fm")
-        || lower.contains("listening-api") || content.contains("听友") {
-        return .tingyou
-    }
-    return .none
-}
-func isSupportedSourceContent(_ content: String) -> Bool { sourceKind(of: content) != .none }
-/// 当前已导入源类型（读持久化内容，重启后仍有效）
-func currentSourceKind() -> SourceKind {
-    sourceKind(of: UserDefaults.standard.string(forKey: "sourceContent") ?? "")
-}
-/// 当前已导入源是否已生效
-func sourceIsActive() -> Bool { currentSourceKind() != .none }
+// MARK: - 通用书源规则引擎（Legado 规则子集）
+//
+// App 不自带任何书源：所有站点地址、分类、接口和解析规则都来自用户导入的
+// 书源 JSON，引擎只按源里写的规则发请求、取字段。删掉导入的源，App 就没有
+// 任何可用的站点信息。支持的规则子集：
+// - URL 模板 {{key}} / {{page}}，URL 后跟 ,{"method":"POST","body":"..."} 选项
+// - JSON 规则 $.a.b[*] / $.field / 模板 https://…/{{$.id}}
+// - HTML 规则 class.xxx / tag.xxx / tag.p.0 / 链式 class.a@tag.li /
+//   @text @href @src @html / ##正则##替换
+// - @js: 规则（JavaScriptCore，注入 result 与 baseUrl）
 
 /// 书源列表条目：可导入多个源并存，点选任意一个切换为当前生效源。
 struct SourceItem: Codable, Identifiable, Equatable {
@@ -73,36 +63,102 @@ struct SourceItem: Codable, Identifiable, Equatable {
     var name: String
     var content: String
     var importedAt: Date
-    var kind: SourceKind { sourceKind(of: content) }
-    var kindLabel: String {
-        switch kind {
-        case .tingyou: return "听友FM"
-        case .yuetingba: return "悦听吧"
-        case .none: return "暂不支持"
+    /// 内容能否被规则引擎解析（格式合法的书源才可生效）
+    var isValid: Bool { LegadoSource.parse(content) != nil }
+    var statusLabel: String { isValid ? "书源" : "格式不支持" }
+}
+
+/// 解析后的书源：全部字段来自导入的源 JSON，代码里不写任何站点信息。
+struct LegadoSource {
+    var name: String
+    var baseUrl: String
+    var headers: [String: String]
+    var searchUrl: String
+    var explore: [(String, String)] // (分类名, URL 模板)
+    var ruleSearch: [String: String]
+    var ruleExplore: [String: String]
+    var ruleBookInfo: [String: String]
+    var ruleToc: [String: String]
+    var ruleContent: [String: String]
+
+    /// 解析源内容（JSON 对象或数组取第一个）。缺 searchUrl / ruleSearch.bookList
+    /// 等关键字段时返回 nil，表示源格式不支持。
+    static func parse(_ content: String) -> LegadoSource? {
+        guard let obj = try? JSONSerialization.jsonObject(with: Data(content.utf8)) else { return nil }
+        let dict: [String: Any]?
+        if let arr = obj as? [[String: Any]] { dict = arr.first }
+        else { dict = obj as? [String: Any] }
+        guard let d = dict else { return nil }
+        func str(_ key: String) -> String { (d[key] as? String) ?? "" }
+        func rules(_ key: String) -> [String: String] {
+            guard let r = d[key] as? [String: Any] else { return [:] }
+            var out: [String: String] = [:]
+            for (k, v) in r {
+                if let s = v as? String { out[k] = s }
+                else if let n = v as? NSNumber { out[k] = n.stringValue }
+            }
+            return out
         }
+        let searchUrl = str("searchUrl").trimmingCharacters(in: .whitespacesAndNewlines)
+        let ruleSearch = rules("ruleSearch")
+        guard !searchUrl.isEmpty, !(ruleSearch["bookList"] ?? "").isEmpty else { return nil }
+        // header 可能是 JSON 字符串，也可能是对象
+        var headers: [String: String] = [:]
+        if let hs = d["header"] as? String,
+           let hd = try? JSONSerialization.jsonObject(with: Data(hs.utf8)) as? [String: Any] {
+            for (k, v) in hd { if let s = v as? String { headers[k] = s } }
+        } else if let hd = d["header"] as? [String: Any] {
+            for (k, v) in hd { if let s = v as? String { headers[k] = s } }
+        }
+        // exploreUrl：每行「分类名::URL」，也兼容 JSON 数组字符串
+        var explore: [(String, String)] = []
+        let exploreRaw = str("exploreUrl").trimmingCharacters(in: .whitespacesAndNewlines)
+        if exploreRaw.hasPrefix("["),
+           let arr = try? JSONSerialization.jsonObject(with: Data(exploreRaw.utf8)) as? [[String: Any]] {
+            for item in arr {
+                let title = (item["title"] as? String) ?? "推荐"
+                let url = (item["url"] as? String) ?? ""
+                if !url.isEmpty { explore.append((title, url)) }
+            }
+        } else if !exploreRaw.isEmpty {
+            for line in exploreRaw.components(separatedBy: "\n") {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.isEmpty { continue }
+                if let r = t.range(of: "::") {
+                    explore.append((String(t[..<r.lowerBound]), String(t[r.upperBound...])))
+                } else {
+                    explore.append(("推荐", t))
+                }
+            }
+        }
+        return LegadoSource(name: str("bookSourceName"),
+                            baseUrl: str("bookSourceUrl"),
+                            headers: headers,
+                            searchUrl: searchUrl,
+                            explore: explore,
+                            ruleSearch: ruleSearch,
+                            ruleExplore: rules("ruleExplore"),
+                            ruleBookInfo: rules("ruleBookInfo"),
+                            ruleToc: rules("ruleToc"),
+                            ruleContent: rules("ruleContent"))
     }
 }
 
-// MARK: - 悦听吧（yuetingba.cn）解析
-// 搜索/榜单/详情均为服务端渲染 HTML；播放走 /api/app/docs-listen/{章节GUID}/audio-url，
-// 返回纯文本签名 mp3 直链（约 10 分钟过期，每次播放现请求，不缓存直链）。无需登录。
-func yuetingbaRequest(_ urlString: String) -> URLRequest? {
-    guard let url = URL(string: urlString) else { return nil }
-    var req = URLRequest(url: url)
-    req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-    req.setValue("http://yuetingba.cn/", forHTTPHeaderField: "Referer")
-    req.setValue("web", forHTTPHeaderField: "X-Ytb-Device")
-    return req
+/// 当前已导入并生效的书源（读持久化内容，重启后仍有效；未导入返回 nil）
+func currentLegadoSource() -> LegadoSource? {
+    LegadoSource.parse(UserDefaults.standard.string(forKey: "sourceContent") ?? "")
 }
+/// 当前是否已导入可生效的书源
+func sourceIsActive() -> Bool { currentLegadoSource() != nil }
+
 func decodeHTMLEntities(_ text: String) -> String {
-    text.replacingOccurrences(of: "&amp;", with: "&")
-        .replacingOccurrences(of: "&quot;", with: "\"")
-        .replacingOccurrences(of: "&#39;", with: "'")
-        .replacingOccurrences(of: "&lt;", with: "<")
-        .replacingOccurrences(of: "&gt;", with: ">")
-        .replacingOccurrences(of: "&nbsp;", with: " ")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
+    var s = text
+    let pairs = [("&amp;", "&"), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"),
+                 ("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " ")]
+    for (a, b) in pairs { s = s.replacingOccurrences(of: a, with: b) }
+    return s.trimmingCharacters(in: .whitespacesAndNewlines)
 }
+
 /// 返回每条匹配的捕获组数组（第 0 组为整段匹配）
 func regexGroups(_ pattern: String, _ text: String) -> [[String]] {
     guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else { return [] }
@@ -113,147 +169,629 @@ func regexGroups(_ pattern: String, _ text: String) -> [[String]] {
         }
     }
 }
-func firstGroup(_ pattern: String, _ text: String) -> String {
-    regexGroups(pattern, text).first?.dropFirst().first ?? ""
-}
-/// 解析悦听吧搜索/榜单页的书单 HTML。书籍 id 用 "ytb:{GUID}" 与听友FM 数字 id 区分，
-/// 避免两个源的书架/历史/下载互相串扰。
-func parseYuetingbaBooks(_ html: String) -> [Book] {
-    let chunks = html.components(separatedBy: "box-list-item")
-    let parts = chunks.count > 1 ? Array(chunks.dropFirst()) : [html]
-    var seen = Set<String>()
-    var books: [Book] = []
-    for part in parts {
-        let guid = firstGroup(#"/book/detail/([0-9a-f]{8}-[0-9a-f-]{27})"#, part)
-        guard !guid.isEmpty, !seen.contains(guid) else { continue }
-        var title = decodeHTMLEntities(firstGroup(#"text-title[^>]*>([^<]+)</a>"#, part))
-        if title.isEmpty {
-            let alt = decodeHTMLEntities(firstGroup(#"<img[^>]+alt=["']([^"']+)["']"#, part))
-            title = decodeHTMLEntities(firstGroup("《([^》]+)》", alt))
-        }
-        guard !title.isEmpty else { continue }
-        seen.insert(guid)
-        let cover = decodeHTMLEntities(firstGroup(#"<img[^>]+src=["']([^"']+)["']"#, part))
-        var author = decodeHTMLEntities(firstGroup(#"作者：\s*(?:<[^>]+>)?([^<]+)"#, part))
-        if author.isEmpty {
-            author = decodeHTMLEntities(firstGroup(#"演播：\s*(?:<[^>]+>)?([^<]+)"#, part))
-        }
-        let count = Int(firstGroup(#"集数：\s*(\d+)"#, part)) ?? 0
-        books.append(Book(id: "ytb:" + guid, title: title, cover: cover, author: author, count: count))
+
+// MARK: 轻量 HTML DOM（够用即可，不引第三方库）
+
+final class HTMLElement {
+    var tag: String
+    var attrs: [String: String] = [:]
+    var children: [HTMLElement] = []
+    var text: String = ""       // #text 节点的原文
+    var outerHTML: String = ""  // 元素在原文中的完整片段
+    var innerHTML: String = ""
+    init(tag: String) { self.tag = tag }
+
+    var classList: [String] {
+        (attrs["class"] ?? "").split(separator: " ").map(String.init)
     }
-    if books.count > 1 { return books }
-    // 榜单/分类页若不是 box-list-item 结构：按详情链接全局兜底解析（封面链接 + 标题链接合并）
-    var byGuid: [String: Book] = [:]
-    var order: [String] = []
-    let links = regexGroups(#"<a[^>]+href=["'][^"']*/book/detail/([0-9a-f]{8}-[0-9a-f-]{27})/0["'][^>]*>(.*?)</a>"#, html)
-    for link in links where link.count >= 3 {
-        let guid = link[1]
-        let inner = link[2]
-        let cover = decodeHTMLEntities(firstGroup(#"<img[^>]+src=["']([^"']+)["']"#, inner))
-        let alt = decodeHTMLEntities(firstGroup(#"<img[^>]+alt=["']([^"']+)["']"#, inner))
-        var title = decodeHTMLEntities(inner.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression))
-        if title.isEmpty { title = decodeHTMLEntities(firstGroup("《([^》]+)》", alt)) }
-        let author = decodeHTMLEntities(firstGroup(#"作者([^\-—]+)"#, alt))
-        if let old = byGuid[guid] {
-            byGuid[guid] = Book(id: old.id,
-                                title: old.title.isEmpty ? title : old.title,
-                                cover: old.cover.isEmpty ? cover : old.cover,
-                                author: old.author.isEmpty ? author : old.author,
-                                count: old.count)
-        } else if !title.isEmpty || !cover.isEmpty {
-            byGuid[guid] = Book(id: "ytb:" + guid, title: title, cover: cover, author: author, count: 0)
-            order.append(guid)
-        }
+    /// 全部后代文本（去标签、解实体、合并空白）
+    var textContent: String {
+        if tag == "#text" { return text }
+        let joined = children.map { $0.textContent }.joined(separator: " ")
+        let collapsed = joined.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        return decodeHTMLEntities(collapsed)
     }
-    let fallback = order.compactMap { byGuid[$0] }.filter { !$0.title.isEmpty }
-    return fallback.count > books.count ? fallback : books
-}
-func fetchYuetingbaBooks(_ urlString: String) async -> [Book]? {
-    guard let req = yuetingbaRequest(urlString),
-          let (data, _) = try? await URLSession.shared.data(for: req),
-          let html = String(data: data, encoding: .utf8) else { return nil }
-    return parseYuetingbaBooks(html)
+    func descendants(matching step: HTMLSelectorStep) -> [HTMLElement] {
+        var out: [HTMLElement] = []
+        for child in children {
+            if child.tag != "#text" {
+                if step.matches(child) { out.append(child) }
+                out.append(contentsOf: child.descendants(matching: step))
+            }
+        }
+        return out
+    }
 }
 
-func apiRequest(_ path: String) -> URLRequest {
-    var req = URLRequest(url: URL(string: "https://tingyoufm.com" + path)!)
-    req.setValue("https://tingyoufm.com/", forHTTPHeaderField: "Referer")
-    return req
+struct HTMLSelectorStep {
+    var kind: String // class / tag / id
+    var value: String
+    var index: Int? = nil
+    func matches(_ el: HTMLElement) -> Bool {
+        switch kind {
+        case "class": return value.split(separator: ".").allSatisfy { el.classList.contains(String($0)) }
+        case "id": return el.attrs["id"] == value
+        default: return el.tag == value.lowercased()
+        }
+    }
+    /// 解析一步选择器：class.xxx / tag.p.0（第 N 个）/ id.xxx / .xxx / #xxx / 纯标签名
+    static func parse(_ raw: String) -> HTMLSelectorStep? {
+        let s = raw.trimmingCharacters(in: .whitespaces)
+        if s.isEmpty { return nil }
+        if s.hasPrefix(".") { return HTMLSelectorStep(kind: "class", value: String(s.dropFirst())) }
+        if s.hasPrefix("#") { return HTMLSelectorStep(kind: "id", value: String(s.dropFirst())) }
+        let parts = s.split(separator: ".").map(String.init)
+        guard let head = parts.first else { return nil }
+        if ["class", "tag", "id"].contains(head), parts.count >= 2 {
+            var rest = Array(parts.dropFirst())
+            var index: Int? = nil
+            if rest.count >= 2, let n = Int(rest.last ?? "") {
+                index = n
+                rest = Array(rest.dropLast())
+            }
+            return HTMLSelectorStep(kind: head, value: rest.joined(separator: "."), index: index)
+        }
+        return HTMLSelectorStep(kind: "tag", value: head)
+    }
 }
-func parseBooks(_ list: [[String: Any]]) -> [Book] {
-    list.map { item in
-        Book(id: "\(item["id"] ?? "")",
-             title: item["title"] as? String ?? "",
-             cover: item["cover_url"] as? String ?? "",
-             author: (item["teller"] as? String) ?? (item["author"] as? String ?? ""),
-             count: item["count"] as? Int ?? 0)
-    }.filter { !$0.id.isEmpty && !$0.title.isEmpty }
+
+/// 把 HTML 片段解析成 DOM 树（容错：标签不闭合/错位不崩溃）
+func parseHTML(_ html: String) -> HTMLElement {
+    let root = HTMLElement(tag: "#root")
+    root.outerHTML = html
+    root.innerHTML = html
+    let voidTags: Set<String> = ["img", "br", "hr", "input", "meta", "link", "source", "area", "base", "col", "embed", "track", "wbr"]
+    let ns = html as NSString
+    var stack: [(el: HTMLElement, outerStart: Int, innerStart: Int)] = [(root, 0, 0)]
+    var pos = 0
+    func appendText(_ from: Int, to: Int) {
+        guard to > from else { return }
+        let node = HTMLElement(tag: "#text")
+        node.text = ns.substring(with: NSRange(location: from, length: to - from))
+        node.outerHTML = node.text
+        stack.last?.el.children.append(node)
+    }
+    while pos < ns.length {
+        let lt = ns.range(of: "<", options: [], range: NSRange(location: pos, length: ns.length - pos))
+        if lt.location == NSNotFound {
+            appendText(pos, to: ns.length)
+            break
+        }
+        appendText(pos, to: lt.location)
+        // 找标签结束的 >（跳过引号内的 >）
+        var i = lt.location + 1
+        var quote: unichar = 0
+        while i < ns.length {
+            let c = ns.character(at: i)
+            if quote != 0 {
+                if c == quote { quote = 0 }
+            } else if c == 34 || c == 39 { // " 或 '
+                quote = c
+            } else if c == 62 { // >
+                break
+            }
+            i += 1
+        }
+        if i >= ns.length { break }
+        let tagEnd = i + 1
+        let inside = ns.substring(with: NSRange(location: lt.location + 1, length: i - lt.location - 1))
+            .trimmingCharacters(in: .whitespaces)
+        pos = tagEnd
+        if inside.hasPrefix("!") || inside.hasPrefix("?") { continue } // 注释/声明
+        if inside.hasPrefix("/") {
+            // 闭合标签：弹栈到匹配的开标签（容错错位）
+            let name = inside.dropFirst().split(separator: " ").first.map(String.init)?.lowercased() ?? ""
+            if let idx = stack.lastIndex(where: { $0.el.tag == name }), idx > 0 {
+                while stack.count > idx {
+                    let frame = stack.removeLast()
+                    frame.el.innerHTML = ns.substring(with: NSRange(location: frame.innerStart,
+                                                                     length: max(0, lt.location - frame.innerStart)))
+                    frame.el.outerHTML = ns.substring(with: NSRange(location: frame.outerStart,
+                                                                     length: tagEnd - frame.outerStart))
+                }
+            }
+            continue
+        }
+        let selfClosing = inside.hasSuffix("/")
+        let body = selfClosing ? String(inside.dropLast()) : inside
+        let name = body.split(separator: " ").first.map(String.init)?.lowercased() ?? ""
+        if name.isEmpty { continue }
+        let el = HTMLElement(tag: name)
+        for m in regexGroups(#"([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#, body) where m.count >= 5 {
+            el.attrs[m[1].lowercased()] = decodeHTMLEntities(m[2].isEmpty ? (m[3].isEmpty ? m[4] : m[3]) : m[2])
+        }
+        stack.last?.el.children.append(el)
+        if voidTags.contains(name) || selfClosing {
+            el.outerHTML = ns.substring(with: NSRange(location: lt.location, length: tagEnd - lt.location))
+            el.innerHTML = ""
+        } else {
+            stack.append((el, lt.location, tagEnd))
+        }
+    }
+    // 未闭合的标签：补齐片段
+    while stack.count > 1 {
+        let frame = stack.removeLast()
+        frame.el.innerHTML = ns.substring(with: NSRange(location: frame.innerStart,
+                                                         length: max(0, ns.length - frame.innerStart)))
+        frame.el.outerHTML = ns.substring(with: NSRange(location: frame.outerStart,
+                                                         length: ns.length - frame.outerStart))
+    }
+    return root
 }
-func fetchChapters(_ bookId: String) async -> [Chapter] {
-    guard sourceIsActive() else { return [] } // 未导入源不请求接口
-    if currentSourceKind() == .yuetingba {
-        // 悦听吧：详情页每页 200 集，路径尾数是起始偏移量（/0、/200、/400…）
-        guard bookId.hasPrefix("ytb:") else { return [] } // 不是悦听吧的书（切源后旧书架）
-        let guid = String(bookId.dropFirst(4))
-        var all: [Chapter] = []
+
+// MARK: 规则求值
+
+enum RuleContext {
+    case json(Any)
+    case html(String)
+    /// @js: 里 result 的初始值：JSON 转字符串，HTML/纯文本用原文
+    var rawString: String {
+        switch self {
+        case .json(let v): return RuleEngine.stringify(v)
+        case .html(let s): return s
+        }
+    }
+}
+
+struct RuleEngine {
+    let source: LegadoSource
+
+    static func stringify(_ v: Any) -> String {
+        if let s = v as? String { return s }
+        if v is NSNull { return "" }
+        if let n = v as? NSNumber {
+            let d = n.doubleValue
+            if d == d.rounded() && abs(d) < 1e15 { return String(Int(d)) }
+            return n.stringValue
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: v),
+           let s = String(data: data, encoding: .utf8) { return s }
+        return "\(v)"
+    }
+
+    /// 响应文本 -> 上下文：能解析成 JSON 对象/数组就按 JSON，否则按 HTML/纯文本
+    func context(from text: String) -> RuleContext {
+        if let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
+           obj is [String: Any] || obj is [Any] {
+            return .json(obj)
+        }
+        return .html(text)
+    }
+
+    // JSON 路径 $.a.b[*] / $.a[0] / $.field
+    func jsonValues(_ path: String, in root: Any) -> [Any] {
+        var values: [Any] = [root]
+        let tokens = regexGroups(#"([A-Za-z0-9_]+)|\[(\*|\d+)\]"#, String(path.dropFirst()))
+        for tok in tokens where tok.count >= 3 {
+            var next: [Any] = []
+            if !tok[1].isEmpty {
+                for v in values {
+                    if let d = v as? [String: Any], let hit = d[tok[1]] { next.append(hit) }
+                }
+            } else if tok[2] == "*" {
+                for v in values {
+                    if let a = v as? [Any] { next.append(contentsOf: a) }
+                    else if let d = v as? [String: Any] { next.append(contentsOf: d.values) }
+                }
+            } else if let idx = Int(tok[2]) {
+                for v in values {
+                    if let a = v as? [Any], a.indices.contains(idx) { next.append(a[idx]) }
+                }
+            }
+            values = next
+            if values.isEmpty { break }
+        }
+        return values
+    }
+
+    /// 模板字符串里的 {{$.field}} 用当前 JSON 对象填充
+    func fillTemplate(_ template: String, ctx: RuleContext, base: String = "") -> String {
+        var out = template
+        for m in regexGroups(#"\{\{(\$\.[^}]+)\}\}"#, template) where m.count >= 2 {
+            var value = ""
+            if case .json(let root) = ctx {
+                value = jsonValues(m[1], in: root).first.map(RuleEngine.stringify) ?? ""
+            }
+            if value.isEmpty {
+                // 详情 JSON 没带 id 等字段时，用详情页地址最后一段兜底填充
+                let path = base.split(separator: ",").first.map(String.init) ?? base
+                value = path.split(separator: "/").last.map(String.init) ?? ""
+            }
+            out = out.replacingOccurrences(of: m[0], with: value)
+        }
+        return out
+    }
+
+    /// HTML 选择器链求值：返回命中的元素列表
+    func selectElements(_ steps: [HTMLSelectorStep], in html: String) -> [HTMLElement] {
+        var current = [parseHTML(html)]
+        for step in steps {
+            var next: [HTMLElement] = []
+            for el in current {
+                let matches = el.descendants(matching: step)
+                if let idx = step.index {
+                    if matches.indices.contains(idx) { next.append(matches[idx]) }
+                } else {
+                    next.append(contentsOf: matches)
+                }
+            }
+            current = next
+            if current.isEmpty { break }
+        }
+        return current
+    }
+
+    /// 相对地址补全为绝对地址（保留 ,{...} 请求选项后缀不动）
+    func resolveURL(_ raw: String, base: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return "" }
+        var urlPart = t
+        var suffix = ""
+        if let r = t.range(of: ",{") {
+            urlPart = String(t[..<r.lowerBound])
+            suffix = String(t[r.lowerBound...])
+        }
+        if urlPart.hasPrefix("http://") || urlPart.hasPrefix("https://") { return t }
+        let baseString = base.isEmpty ? source.baseUrl : base
+        if urlPart.hasPrefix("//") {
+            let scheme = baseString.hasPrefix("https") ? "https:" : "http:"
+            return scheme + urlPart + suffix
+        }
+        if let baseURL = URL(string: baseString),
+           let resolved = URL(string: urlPart.replacingOccurrences(of: " ", with: "%20"), relativeTo: baseURL) {
+            return resolved.absoluteString + suffix
+        }
+        return t
+    }
+
+    /// 单条规则求值为字符串（支持 ##替换、@js:、模板、JSON、HTML 选择器链）
+    func eval(_ rule: String, ctx: RuleContext, base: String) -> String {
+        let r = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        if r.isEmpty { return "" }
+        if let jsRange = r.range(of: "@js:") {
+            let head = String(r[..<jsRange.lowerBound])
+            let code = String(r[jsRange.upperBound...])
+            let result = head.isEmpty ? ctx.rawString : eval(head, ctx: ctx, base: base)
+            return runJS(code, result: result, baseUrl: base)
+        }
+        if r.contains("##") {
+            let parts = r.components(separatedBy: "##")
+            var value = eval(parts[0], ctx: ctx, base: base)
+            var i = 1
+            while i < parts.count {
+                let pattern = parts[i]
+                let replacement = i + 1 < parts.count ? parts[i + 1] : ""
+                if !pattern.isEmpty,
+                   let re = try? NSRegularExpression(pattern: pattern) {
+                    value = re.stringByReplacingMatches(
+                        in: value, range: NSRange(location: 0, length: (value as NSString).length),
+                        withTemplate: replacement)
+                }
+                i += 2
+            }
+            return value.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if r.contains("{{$.") { return fillTemplate(r, ctx: ctx, base: base) }
+        if r.hasPrefix("$") {
+            guard case .json(let root) = ctx else { return "" }
+            return jsonValues(r, in: root).first.map(RuleEngine.stringify) ?? ""
+        }
+        // HTML 选择器链：class.a@tag.li@text
+        guard case .html(let html) = ctx else { return "" }
+        let segments = r.split(separator: "@").map(String.init)
+        var steps: [HTMLSelectorStep] = []
+        var attr = "text"
+        for (i, seg) in segments.enumerated() {
+            let isSelector = seg.hasPrefix("class.") || seg.hasPrefix("tag.") || seg.hasPrefix("id.")
+                || seg.hasPrefix(".") || seg.hasPrefix("#")
+            if i == segments.count - 1 && !isSelector && !steps.isEmpty {
+                attr = seg.lowercased()
+            } else if let step = HTMLSelectorStep.parse(seg) {
+                steps.append(step)
+            }
+        }
+        guard let el = selectElements(steps, in: html).first else { return "" }
+        return attributeValue(el, attr: attr, base: base)
+    }
+
+    func attributeValue(_ el: HTMLElement, attr: String, base: String) -> String {
+        switch attr {
+        case "text", "owntext": return el.textContent
+        case "html": return el.innerHTML
+        case "href", "src": return resolveURL(el.attrs[attr] ?? "", base: base)
+        default:
+            let v = el.attrs[attr] ?? ""
+            return (attr.hasSuffix("src") || attr.hasSuffix("href")) ? resolveURL(v, base: base) : v
+        }
+    }
+
+    /// 列表规则求值（bookList / chapterList）：切分成逐项上下文
+    func evalList(_ rule: String, ctx: RuleContext, base: String) -> [RuleContext] {
+        let r = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        if r.isEmpty { return [] }
+        if r.hasPrefix("$") {
+            guard case .json(let root) = ctx else { return [] }
+            return jsonValues(r, in: root).map { .json($0) }
+        }
+        guard case .html(let html) = ctx else { return [] }
+        let steps = r.split(separator: "@").compactMap { HTMLSelectorStep.parse(String($0)) }
+        return selectElements(steps, in: html).map { .html($0.outerHTML) }
+    }
+
+    /// 同一规则的全部命中值（nextTocUrl 分页候选等场景）
+    func evalAll(_ rule: String, ctx: RuleContext, base: String) -> [String] {
+        let r = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        if r.isEmpty { return [] }
+        if r.hasPrefix("$") {
+            guard case .json(let root) = ctx else { return [] }
+            return jsonValues(r, in: root).map(RuleEngine.stringify)
+        }
+        guard case .html(let html) = ctx else { return [] }
+        let segments = r.split(separator: "@").map(String.init)
+        var steps: [HTMLSelectorStep] = []
+        var attr = "text"
+        for (i, seg) in segments.enumerated() {
+            let isSelector = seg.hasPrefix("class.") || seg.hasPrefix("tag.") || seg.hasPrefix("id.")
+                || seg.hasPrefix(".") || seg.hasPrefix("#")
+            if i == segments.count - 1 && !isSelector && !steps.isEmpty {
+                attr = seg.lowercased()
+            } else if let step = HTMLSelectorStep.parse(seg) {
+                steps.append(step)
+            }
+        }
+        return selectElements(steps, in: html).map { attributeValue($0, attr: attr, base: base) }
+    }
+
+    /// @js: 规则：注入 result / baseUrl，返回值转字符串；失败返回原 result 兜底
+    func runJS(_ code: String, result: String, baseUrl: String) -> String {
+        guard let js = JSContext() else { return result }
+        js.setObject(result, forKeyedSubscript: "result" as NSString)
+        js.setObject(baseUrl, forKeyedSubscript: "baseUrl" as NSString)
+        guard let value = js.evaluateScript(code),
+              !value.isUndefined, !value.isNull,
+              let s = value.toString() else { return result }
+        return s
+    }
+
+    // MARK: 请求
+
+    /// URL 模板 + 选项拼请求：{{key}}（URL 里编码、body 里原文）、{{page}}；
+    /// 模板可跟 ,{"method":"POST","body":"...","headers":{...}} 选项
+    func makeRequest(template: String, key: String = "", page: Int = 1, base: String = "") -> URLRequest? {
+        var urlPart = template
+        var options: [String: Any] = [:]
+        if let r = template.range(of: ",{") {
+            urlPart = String(template[..<r.lowerBound])
+            var optJSON = "{" + String(template[r.upperBound...])
+            let keyEscaped = key.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            optJSON = optJSON.replacingOccurrences(of: "{{key}}", with: keyEscaped)
+                .replacingOccurrences(of: "{{page}}", with: String(page))
+            if let parsed = try? JSONSerialization.jsonObject(with: Data(optJSON.utf8)) as? [String: Any] {
+                options = parsed
+            }
+        }
+        let keyEncoded = key.addingPercentEncoding(
+            withAllowedCharacters: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? key
+        urlPart = urlPart.replacingOccurrences(of: "{{key}}", with: keyEncoded)
+            .replacingOccurrences(of: "{{page}}", with: String(page))
+        let absolute = resolveURL(urlPart, base: base)
+        guard let url = URL(string: absolute.replacingOccurrences(of: " ", with: "%20")) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        for (k, v) in source.headers { req.setValue(v, forHTTPHeaderField: k) }
+        if let extra = options["headers"] as? [String: Any] {
+            for (k, v) in extra { if let s = v as? String { req.setValue(s, forHTTPHeaderField: k) } }
+        }
+        if let method = options["method"] as? String, !method.isEmpty {
+            req.httpMethod = method.uppercased()
+        }
+        if let body = options["body"] as? String, !body.isEmpty {
+            if req.httpMethod == nil || req.httpMethod == "GET" { req.httpMethod = "POST" }
+            req.httpBody = Data(body.utf8)
+            if req.value(forHTTPHeaderField: "Content-Type") == nil {
+                let trimmed = body.trimmingCharacters(in: .whitespaces)
+                req.setValue(trimmed.hasPrefix("{") || trimmed.hasPrefix("[")
+                             ? "application/json" : "application/x-www-form-urlencoded",
+                             forHTTPHeaderField: "Content-Type")
+            }
+        }
+        return req
+    }
+
+    /// 按模板发请求，返回 (响应文本, 最终 URL)
+    func fetchText(template: String, key: String = "", page: Int = 1, base: String = "") async -> (String, String)? {
+        guard let req = makeRequest(template: template, key: key, page: page, base: base),
+              let (data, response) = try? await URLSession.shared.data(for: req) else { return nil }
+        let finalUrl = response.url?.absoluteString ?? req.url?.absoluteString ?? base
+        if let s = String(data: data, encoding: .utf8) { return (s, finalUrl) }
+        let gb = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncodings.GB_18030_2000.rawValue))
+        if let s = String(data: data, encoding: gb) { return (s, finalUrl) }
+        return (String(decoding: data, as: UTF8.self), finalUrl)
+    }
+
+    // MARK: 书单 / 章节 / 播放地址
+
+    func parseBooks(text: String, finalUrl: String, rules: [String: String]) -> [Book] {
+        let ctx = context(from: text)
         var seen = Set<String>()
-        var offset = 0
-        while offset <= 10000 {
-            guard let req = yuetingbaRequest("http://yuetingba.cn/book/detail/\(guid)/\(offset)"),
-                  let (data, _) = try? await URLSession.shared.data(for: req),
-                  let html = String(data: data, encoding: .utf8) else { break }
-            let links = regexGroups(#"href=["'](?:https?://yuetingba\.cn)?/book/ting/([0-9a-f]{8}-[0-9a-f-]{27})["'][^>]*>([^<]{1,80})</a>"#, html)
+        var books: [Book] = []
+        for item in evalList(rules["bookList"] ?? "", ctx: ctx, base: finalUrl) {
+            let name = decodeHTMLEntities(eval(rules["name"] ?? "", ctx: item, base: finalUrl))
+            let bookUrl = resolveURL(eval(rules["bookUrl"] ?? "", ctx: item, base: finalUrl), base: finalUrl)
+            guard !name.isEmpty, !bookUrl.isEmpty, !seen.contains(bookUrl) else { continue }
+            seen.insert(bookUrl)
+            var author = decodeHTMLEntities(eval(rules["author"] ?? "", ctx: item, base: finalUrl))
+            if author.isEmpty {
+                author = decodeHTMLEntities(eval(rules["kind"] ?? "", ctx: item, base: finalUrl))
+            }
+            let cover = resolveURL(eval(rules["coverUrl"] ?? "", ctx: item, base: finalUrl), base: finalUrl)
+            let intro = decodeHTMLEntities(eval(rules["intro"] ?? "", ctx: item, base: finalUrl))
+            // 集数：lastChapter 是纯数字或含「集」时取其中数字
+            var count = 0
+            let last = eval(rules["lastChapter"] ?? "", ctx: item, base: finalUrl)
+            if last.allSatisfy({ $0.isNumber }) || last.contains("集") {
+                count = Int(regexGroups(#"(\d+)"#, last).first?.last ?? "") ?? 0
+            }
+            books.append(Book(id: bookUrl, title: name, cover: cover, author: author, count: count, intro: intro))
+        }
+        return books
+    }
+
+    func fetchExplore(template: String) async -> [Book]? {
+        guard let (text, finalUrl) = await fetchText(template: template) else { return nil }
+        let rules = (source.ruleExplore["bookList"] ?? "").isEmpty ? source.ruleSearch : source.ruleExplore
+        return parseBooks(text: text, finalUrl: finalUrl, rules: rules)
+    }
+
+    func fetchSearch(keyword: String) async -> [Book]? {
+        guard let (text, finalUrl) = await fetchText(template: source.searchUrl, key: keyword) else { return nil }
+        return parseBooks(text: text, finalUrl: finalUrl, rules: source.ruleSearch)
+    }
+
+    /// 章节时长：优先源里写的 duration 规则，其次 JSON 通用字段（duration 等）
+    func chapterDuration(item: RuleContext, base: String) -> Double {
+        let ruled = eval(source.ruleToc["duration"] ?? "", ctx: item, base: base)
+        if let d = parseDuration(ruled), d > 0 { return d }
+        if case .json(let v) = item, let d = v as? [String: Any] {
+            for key in ["duration", "durationSeconds", "timeLength", "length"] {
+                if let n = d[key] as? NSNumber, n.doubleValue > 0 { return n.doubleValue }
+                if let s = d[key] as? String, let parsed = parseDuration(s), parsed > 0 { return parsed }
+            }
+        }
+        return 0
+    }
+
+    func parseDuration(_ s: String) -> Double? {
+        let t = s.trimmingCharacters(in: .whitespaces)
+        if t.isEmpty { return nil }
+        if let d = Double(t) { return d }
+        let parts = t.split(separator: ":").compactMap { Double($0) }
+        if parts.count == 2 { return parts[0] * 60 + parts[1] }
+        if parts.count == 3 { return parts[0] * 3600 + parts[1] * 60 + parts[2] }
+        return nil
+    }
+
+    /// 目录：先请求 bookUrl 详情页，ruleBookInfo.tocUrl 有值则去目录页，
+    /// 无值则详情页本身就是目录页；nextTocUrl 自动翻全（上限 50 页、去重防循环）
+    func fetchChapters(book: Book) async -> [Chapter] {
+        guard let (detailText, detailUrl) = await fetchText(template: book.id) else { return [] }
+        var tocText = detailText
+        var tocUrl = detailUrl
+        let tocRule = source.ruleBookInfo["tocUrl"] ?? ""
+        if !tocRule.isEmpty {
+            let target = resolveURL(eval(tocRule, ctx: context(from: detailText), base: detailUrl), base: detailUrl)
+            if !target.isEmpty, target != detailUrl {
+                guard let fetched = await fetchText(template: target, base: detailUrl) else { return [] }
+                tocText = fetched.0
+                tocUrl = fetched.1
+            }
+        }
+        var chapters: [Chapter] = []
+        var seenUrls = Set<String>()
+        var visitedPages: Set<String> = [tocUrl]
+        var pageText = tocText
+        var pageUrl = tocUrl
+        for _ in 0..<50 {
+            let ctx = context(from: pageText)
             var added = 0
-            for link in links where link.count >= 3 {
-                let cg = link[1]
-                let title = decodeHTMLEntities(link[2])
-                guard !title.isEmpty, !seen.contains(cg) else { continue }
-                seen.insert(cg)
-                all.append(Chapter(id: all.count + 1, title: title, guid: cg))
+            for item in evalList(source.ruleToc["chapterList"] ?? "", ctx: ctx, base: pageUrl) {
+                let name = decodeHTMLEntities(eval(source.ruleToc["chapterName"] ?? "", ctx: item, base: pageUrl))
+                let url = resolveURL(eval(source.ruleToc["chapterUrl"] ?? "", ctx: item, base: pageUrl), base: pageUrl)
+                guard !url.isEmpty, !seenUrls.contains(url) else { continue }
+                seenUrls.insert(url)
+                chapters.append(Chapter(id: chapters.count + 1,
+                                        title: name.isEmpty ? "第 \(chapters.count + 1) 集" : name,
+                                        duration: chapterDuration(item: item, base: pageUrl),
+                                        url: url))
                 added += 1
             }
-            if added == 0 || added < 200 { break }
-            offset += 200
+            if added == 0 { break }
+            // 下一页：nextTocUrl 的全部候选里挑第一个没访问过的
+            let candidates = evalAll(source.ruleToc["nextTocUrl"] ?? "", ctx: ctx, base: pageUrl)
+                .map { resolveURL($0, base: pageUrl) }
+                .filter { !$0.isEmpty && !visitedPages.contains($0) }
+            // 分页候选里优先选页码/偏移量刚好大于当前页的，避免跳到末页漏集
+            func trailingNumber(_ u: String) -> Int? {
+                regexGroups(#"(\d+)(?:\.\w+)?(?:\?.*)?$"#, u).first?.last.flatMap(Int.init)
+            }
+            let currentNumber = trailingNumber(pageUrl)
+            let next = candidates
+                .filter { c in
+                    guard let cn = currentNumber, let n = trailingNumber(c) else { return true }
+                    return n > cn
+                }
+                .min { (trailingNumber($0) ?? Int.max) < (trailingNumber($1) ?? Int.max) }
+                ?? candidates.first
+            guard let next else { break }
+            visitedPages.insert(next)
+            guard let fetched = await fetchText(template: next, base: pageUrl) else { break }
+            pageText = fetched.0
+            pageUrl = fetched.1
+            visitedPages.insert(pageUrl)
         }
-        return all
+        return chapters
     }
-    guard !bookId.hasPrefix("ytb:") else { return [] } // 悦听吧的书需切回悦听吧源
-    let req = apiRequest("/listening-api/chapters/\(bookId)")
-    guard let (data, _) = try? await URLSession.shared.data(for: req),
-          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let list = obj["chapters"] as? [[String: Any]] else { return [] }
-    return list.map { Chapter(id: $0["index"] as? Int ?? 0, title: $0["title"] as? String ?? "", duration: ($0["duration"] as? NSNumber)?.doubleValue ?? 0) }
-}
-func fetchPlayURL(bookId: String, chapterId: Int, chapterGuid: String = "") async -> String? {
-    guard sourceIsActive() else { return nil } // 未导入源不请求接口
-    if currentSourceKind() == .yuetingba {
-        // 悦听吧：按章节 GUID 现请求签名直链（约 10 分钟过期，勿缓存）
-        var guid = chapterGuid
-        if guid.isEmpty {
-            guid = await fetchChapters(bookId).first(where: { $0.id == chapterId })?.guid ?? ""
+
+    /// 播放地址：请求 chapterUrl，ruleContent.content 提取最终音频直链
+    /// （结果可能是 JSON 字段、纯文本直链或 <audio src> 包裹，统一抽 http(s) 地址）
+    func fetchPlayURL(chapter: Chapter) async -> String? {
+        guard !chapter.url.isEmpty,
+              let (text, finalUrl) = await fetchText(template: chapter.url) else { return nil }
+        let rule = source.ruleContent["content"] ?? ""
+        let result = rule.isEmpty ? text : eval(rule, ctx: context(from: text), base: finalUrl)
+        return extractAudioURL(result, base: finalUrl)
+    }
+
+    func extractAudioURL(_ result: String, base: String) -> String? {
+        let t = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let hit = regexGroups(#"(https?://[^\s"'<>]+)"#, t).first?.last {
+            let cleaned = hit.trimmingCharacters(in: CharacterSet(charactersIn: ")]},.;"))
+            if !cleaned.isEmpty { return cleaned }
         }
-        guard !guid.isEmpty,
-              let req = yuetingbaRequest("http://yuetingba.cn/api/app/docs-listen/\(guid)/audio-url"),
-              let (data, _) = try? await URLSession.shared.data(for: req),
-              let text = String(data: data, encoding: .utf8) else { return nil }
-        let url = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return url.hasPrefix("http") ? url : nil
+        // 相对路径直链
+        if t.hasPrefix("/") || t.contains(".mp3") || t.contains(".m4a") || t.contains(".aac") {
+            let resolved = resolveURL(t, base: base)
+            if resolved.hasPrefix("http") { return resolved }
+        }
+        return nil
     }
-    guard !bookId.hasPrefix("ytb:") else { return nil }
-    var req = apiRequest("/listening-api/play")
-    req.httpMethod = "POST"
-    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    req.httpBody = try? JSONSerialization.data(withJSONObject: ["album_id": bookId, "chapter_idx": chapterId, "type": ""])
-    guard let (data, _) = try? await URLSession.shared.data(for: req),
-          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-    return obj["play_url"] as? String
 }
+
+// MARK: - 引擎入口（未导入源一律不发请求）
+
+func fetchExploreBooks(template: String) async -> [Book]? {
+    guard let source = currentLegadoSource() else { return nil }
+    return await RuleEngine(source: source).fetchExplore(template: template)
+}
+func fetchSearchBooks(keyword: String) async -> [Book]? {
+    guard let source = currentLegadoSource() else { return nil }
+    return await RuleEngine(source: source).fetchSearch(keyword: keyword)
+}
+func fetchChapters(_ book: Book) async -> [Chapter] {
+    guard let source = currentLegadoSource() else { return [] }
+    return await RuleEngine(source: source).fetchChapters(book: book)
+}
+func fetchPlayURL(chapter: Chapter) async -> String? {
+    guard let source = currentLegadoSource() else { return nil }
+    return await RuleEngine(source: source).fetchPlayURL(chapter: chapter)
+}
+/// 只有集号时（续播/下载兜底）：先拉目录找到对应集再取播放地址
+func fetchPlayURL(book: Book, chapterId: Int) async -> String? {
+    let list = await fetchChapters(book)
+    guard let ch = list.first(where: { $0.id == chapterId }) else { return nil }
+    return await fetchPlayURL(chapter: ch)
+}
+
 func documentsDir() -> URL {
     FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
 }
 func localFileURL(bookId: String, chapterId: Int) -> URL {
-    let safe = bookId.replacingOccurrences(of: ":", with: "_").replacingOccurrences(of: "/", with: "_")
-    return documentsDir().appendingPathComponent("\(safe)-\(chapterId).m4a")
+    // bookId 现在是 bookUrl（可能很长），用稳定哈希做下载文件名
+    var hash: UInt64 = 1469598103934665603
+    for b in bookId.utf8 { hash = (hash ^ UInt64(b)) &* 1099511628211 }
+    return documentsDir().appendingPathComponent("\(String(hash, radix: 16))-\(chapterId).m4a")
 }
 
 // MARK: - Cover image cache / downsampling / dominant color
@@ -353,18 +891,27 @@ final class Store: ObservableObject {
         didSet { UserDefaults.standard.set(sourceContent, forKey: "sourceContent") }
     }
     /// 多源管理：源列表 + 当前源 id。sourceName/sourceContent 是当前源的镜像，
-    /// 既有推荐重载/播放守卫/currentSourceKind 全部读镜像，切换时同步更新。
+    /// 推荐重载/播放守卫/规则引擎全部读镜像，切换时同步更新。
     @Published var sources: [SourceItem] = [] { didSet { save(sources, "sources") } }
     @Published var currentSourceId: String = UserDefaults.standard.string(forKey: "currentSourceId") ?? "" {
         didSet { UserDefaults.standard.set(currentSourceId, forKey: "currentSourceId") }
     }
     var currentSource: SourceItem? { sources.first { $0.id == currentSourceId } }
-    /// 已导入源类型与是否已生效（听友FM/悦听吧才生效，未导入/其他源为 none/false）
-    var sourceKind: SourceKind { currentSource?.kind ?? .none }
-    var sourceActive: Bool { sourceKind != .none }
-    /// 把当前源同步到镜像（无当前源/不支持时清空镜像，回到未导入状态）
+    /// 当前源能否被规则引擎解析生效（未导入/格式不对为 false）
+    var sourceActive: Bool { currentSource?.isValid == true }
+    /// 当前源的推荐分类（来自源 exploreUrl；无分类则推荐页只显示搜索）
+    private var cachedExploreContent = "\u{1}"
+    private var cachedExploreCategories: [(String, String)] = []
+    var exploreCategories: [(String, String)] {
+        if cachedExploreContent != sourceContent {
+            cachedExploreContent = sourceContent
+            cachedExploreCategories = LegadoSource.parse(sourceContent)?.explore ?? []
+        }
+        return cachedExploreCategories
+    }
+    /// 把当前源同步到镜像（无当前源/格式不对时清空镜像，回到未导入状态）
     func syncCurrentMirror() {
-        if let cur = currentSource, cur.kind != .none {
+        if let cur = currentSource, cur.isValid {
             sourceName = cur.name
             sourceContent = cur.content
         } else {
@@ -372,10 +919,10 @@ final class Store: ObservableObject {
             sourceContent = ""
         }
     }
-    /// 点选切换当前源；不支持的源不能生效，返回 false
+    /// 点选切换当前源；格式不对的源不能生效，返回 false
     @discardableResult
     func activateSource(id: String) -> Bool {
-        guard let item = sources.first(where: { $0.id == id }), item.kind != .none else { return false }
+        guard let item = sources.first(where: { $0.id == id }), item.isValid else { return false }
         currentSourceId = id
         syncCurrentMirror()
         return true
@@ -426,22 +973,22 @@ final class Store: ObservableObject {
 
     init() {
         // 多源迁移：旧版单源（sourceContent/sourceName）自动变成列表第一条并设为当前源，
-        // 老用户升级不丢源、不需重新导入；旧的不支持源也进列表（可删除），但不生效。
+        // 老用户升级不丢源、不需重新导入；旧的格式不对的源也进列表（可删除），但不生效。
         sources = load("sources")
         if sources.isEmpty {
             let legacyContent = UserDefaults.standard.string(forKey: "sourceContent") ?? ""
             if !legacyContent.isEmpty {
                 let legacyName = UserDefaults.standard.string(forKey: "sourceName") ?? ""
-                let fallback = sourceKind(of: legacyContent) == .yuetingba ? "[听]悦听吧"
-                    : (sourceKind(of: legacyContent) == .tingyou ? "[听]听友FM" : "已导入源")
+                let parsedName = LegadoSource.parse(legacyContent)?.name ?? ""
                 let item = SourceItem(id: UUID().uuidString,
-                                      name: (legacyName.isEmpty || legacyName == "未导入源") ? fallback : legacyName,
+                                      name: (legacyName.isEmpty || legacyName == "未导入源")
+                                          ? (parsedName.isEmpty ? "已导入源" : parsedName) : legacyName,
                                       content: legacyContent, importedAt: Date())
                 sources = [item]
-                currentSourceId = item.kind == .none ? "" : item.id
+                currentSourceId = item.isValid ? item.id : 
             }
         }
-        if let cur = currentSource, cur.kind != .none {
+        if let cur = currentSource, cur.isValid {
             sourceName = cur.name
             sourceContent = cur.content
         } else {
@@ -727,7 +1274,7 @@ final class Player: ObservableObject {
         guard let book else { return }
         let chapterId = currentChapterId
         Task {
-            let list = await fetchChapters(book.id)
+            let list = await fetchChapters(book)
             await MainActor.run {
                 if list.isEmpty { return }
                 chapters = list
@@ -754,7 +1301,7 @@ final class Player: ObservableObject {
         var url: URL?
         if FileManager.default.fileExists(atPath: local.path) {
             url = local
-        } else if let s = await fetchPlayURL(bookId: book.id, chapterId: ch.id, chapterGuid: ch.guid) {
+        } else if let s = await fetchPlayURL(chapter: ch) {
             url = URL(string: s)
         }
         guard let playURL = url else { return }
@@ -893,14 +1440,20 @@ final class Player: ObservableObject {
         guard let book, currentChapterId > 0, !downloading else { return }
         let bookId = book.id
         let chapterId = currentChapterId
-        let chapterGuid = chapters.indices.contains(index) ? chapters[index].guid : ""
+        let chapter = chapters.indices.contains(index) ? chapters[index] : nil
         let dest = localFileURL(bookId: bookId, chapterId: chapterId)
         if FileManager.default.fileExists(atPath: dest.path) { downloadMsg = "本集已下载"; return }
         downloading = true
         downloadMsg = "下载中…"
         Task {
             var ok = false
-            if let s = await fetchPlayURL(bookId: bookId, chapterId: chapterId, chapterGuid: chapterGuid), let url = URL(string: s),
+            let playString: String?
+            if let chapter, !chapter.url.isEmpty {
+                playString = await fetchPlayURL(chapter: chapter)
+            } else {
+                playString = await fetchPlayURL(book: book, chapterId: chapterId)
+            }
+            if let s = playString, let url = URL(string: s),
                let (tmp, _) = try? await URLSession.shared.download(from: url) {
                 try? FileManager.default.removeItem(at: dest)
                 ok = (try? FileManager.default.moveItem(at: tmp, to: dest)) != nil
@@ -1003,34 +1556,45 @@ func importSourceData(_ data: Data, filename: String, store: Store) -> String {
         ?? String(decoding: bytes, as: UTF8.self)
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return "导入失败：内容为空" }
-    // 不自带源、也不假装支持其他源：只有听友FM/悦听吧源导入后才生效。
-    // 不支持的源不保存、不启用（已有已生效源时也不会被顶掉）。
-    guard isSupportedSourceContent(trimmed) else {
-        return "该源暂不支持，目前支持听友FM源和悦听吧源"
+    // 通用规则引擎：任意 Legado 格式 JSON 书源都可导入并按源内规则运行；
+    // 只有格式不对（缺 searchUrl / ruleSearch 等关键字段）才拒绝，不保存不启用。
+    guard let obj = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) else {
+        return "源格式不支持：需要 Legado 格式 JSON 书源（包含 searchUrl 和 ruleSearch）"
     }
-
-    func save(_ name: String) -> String {
-        // 进多源列表并设为当前生效源（重复导入更新已有条目）
-        store.addSource(name: name, content: trimmed)
-    }
-    // JSON 源（Legado 格式：对象或数组，含 bookSourceName）
-    if let obj = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) {
-        let dicts: [[String: Any]]
-        if let arr = obj as? [[String: Any]] { dicts = arr }
-        else if let d = obj as? [String: Any] { dicts = [d] }
-        else { dicts = [] }
-        for d in dicts {
-            for key in ["bookSourceName", "name", "title", "sourceName"] {
-                if let n = d[key] as? String, !n.isEmpty { return save(n) }
+    let dicts: [[String: Any]]
+    if let arr = obj as? [[String: Any]] { dicts = arr }
+    else if let d = obj as? [String: Any] { dicts = [d] }
+    else { dicts = [] }
+    // 数组里可能有多个源：合法的全部进列表，第一个设为当前生效
+    var valid: [(name: String, content: String)] = []
+    for d in dicts {
+        guard let data = try? JSONSerialization.data(withJSONObject: d),
+              let content = String(data: data, encoding: .utf8),
+              let parsed = LegadoSource.parse(content) else { continue }
+        var name = parsed.name
+        if name.isEmpty {
+            for key in ["name", "title", "sourceName"] {
+                if let n = d[key] as? String, !n.isEmpty { name = n; break }
             }
         }
-        if !dicts.isEmpty {
+        if name.isEmpty {
             let base = (filename as NSString).deletingPathExtension
-            return save(base.isEmpty ? "已导入源" : base)
+            name = base.isEmpty ? "已导入源" : base
         }
+        valid.append((name, content))
     }
-    // JS / 文本源：按特征识别
-    return save(sourceKind(of: trimmed) == .yuetingba ? "[听]悦听吧" : "[听]听友FM")
+    guard !valid.isEmpty else {
+        return "源格式不支持：需要 Legado 格式 JSON 书源（包含 searchUrl 和 ruleSearch）"
+    }
+    // 倒序加入，使文件里的第一个源最后被设为当前并排在列表顶部
+    var message = ""
+    for item in valid.reversed() {
+        message = store.addSource(name: item.name, content: item.content)
+    }
+    if valid.count > 1 {
+        return "导入成功：共 \(valid.count) 个源，已生效「\(valid[0].name)」"
+    }
+    return message
 }
 
 func importSource(_ url: URL, store: Store) -> String {
@@ -1137,15 +1701,15 @@ struct SourceManageView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("暂无书源", systemImage: "doc.badge.plus")
                             .foregroundStyle(.secondary)
-                        Text("用下方任意一种方式导入，听友FM和悦听吧源可同时保存，点选随时切换。")
+                        Text("用下方任意一种方式导入书源，多个源可同时保存，点选随时切换。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 ForEach(store.sources) { item in
                     Button {
                         dismissKeyboard()
-                        if item.kind == .none {
-                            show("该源暂不支持，目前支持听友FM源和悦听吧源")
+                        if !item.isValid {
+                            show("源格式不支持：需要 Legado 格式 JSON 书源")
                         } else if item.id != store.currentSourceId {
                             store.activateSource(id: item.id)
                             show("已切换到：\(item.name)，已生效")
@@ -1157,7 +1721,7 @@ struct SourceManageView: View {
                                     .foregroundStyle(Color.primary)
                                     .lineLimit(1)
                                 HStack(spacing: 6) {
-                                    Text(item.kindLabel)
+                                    Text(item.statusLabel)
                                     Text(item.importedAt, style: .date)
                                 }
                                 .font(.caption).foregroundStyle(.secondary)
@@ -1167,8 +1731,8 @@ struct SourceManageView: View {
                                 Label("使用中", systemImage: "checkmark.circle.fill")
                                     .font(.subheadline)
                                     .foregroundStyle(Color.primary)
-                            } else if item.kind == .none {
-                                Text("暂不支持")
+                            } else if !item.isValid {
+                                Text("格式不支持")
                                     .font(.subheadline).foregroundStyle(.secondary)
                             } else {
                                 Text("点选切换")
@@ -1287,6 +1851,8 @@ struct BookRow: View {
                 HStack(spacing: 8) {
                     if !b.author.isEmpty {
                         Text(b.author).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    } else if !b.intro.isEmpty {
+                        Text(b.intro).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     if b.count > 0 {
                         Text("共 \(b.count) 集")
@@ -1424,38 +1990,15 @@ struct RecommendView: View {
     @State var keyword = ""
     @State var books: [Book] = []
     @State var msg = ""
-    @State var selectedCategory = "有声小说"
+    @State var selectedCategory = ""
     @State var loading = false
     @State var suggestions: [String] = []
     @State var suggestTask: Task<Void, Never>?
     @FocusState var searchFocused: Bool
     @State var showSourceManage = false
     let hotWords = ["三体", "盗墓笔记", "鬼吹灯", "凡人修仙传", "斗破苍穹", "庆余年", "雪中悍刀行", "诡秘之主"]
-    var categories: [(String, String)] {
-        if store.sourceKind == .yuetingba {
-            return [
-                ("最新更新", "/top/latest/1"),
-                ("收听榜", "/top/plays/1"),
-                ("推荐榜", "/top/recommend/1"),
-                ("玄幻", "/book/1/1"),
-                ("历史", "/book/2/1"),
-                ("武侠", "/book/3/1")
-            ]
-        }
-        return tingyouCategories
-    }
-    let tingyouCategories: [(String, String)] = [
-        ("有声小说", "/listening-api/category?page=1&category=2"),
-        ("评书", "/listening-api/category?page=1&category=1"),
-        ("玄幻奇幻", "/listening-api/category?page=1&category=2&type=46"),
-        ("武侠", "/listening-api/category?page=1&category=2&type=11"),
-        ("言情", "/listening-api/category?page=1&category=2&type=19"),
-        ("相声小品", "/listening-api/category?page=1&category=2&type=21"),
-        ("恐怖惊悚", "/listening-api/category?page=1&category=2&type=14"),
-        ("广播剧", "/listening-api/category?page=1&category=2&type=36"),
-        ("悬疑灵异", "/listening-api/category?page=1&category=2&type=48"),
-        ("都市现代", "/listening-api/category?page=1&category=2&type=49")
-    ]
+    /// 推荐分类完全来自导入源的 exploreUrl；源里没写分类就只显示搜索
+    var categories: [(String, String)] { store.exploreCategories }
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
@@ -1538,7 +2081,7 @@ struct RecommendView: View {
                     .opacity(keyword.trimmingCharacters(in: .whitespaces).isEmpty ? 0.55 : 1)
                     .animation(.spring(response: 0.3, dampingFraction: 0.85), value: keyword.isEmpty)
                 }
-                // 搜索联想下拉：本地历史 + 推荐书名 + 热门词匹配（听友FM 无联想接口）
+                // 搜索联想下拉：本地历史 + 推荐书名 + 热门词匹配（本地联想，不请求接口）
                 if searchFocused && !suggestions.isEmpty {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(suggestions, id: \.self) { s in
@@ -1584,6 +2127,7 @@ struct RecommendView: View {
                         }
                     }
                 }
+                if !categories.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(categories, id: \.0) { cat in
@@ -1610,6 +2154,7 @@ struct RecommendView: View {
                         }
                     }
                 }
+                }
                 if !msg.isEmpty { Text(msg).font(.caption).foregroundStyle(.secondary) }
                 if loading && books.isEmpty {
                     SkeletonBookList()
@@ -1629,17 +2174,17 @@ struct RecommendView: View {
             .navigationBarHidden(true)
             .navigationDestination(for: Book.self) { b in ChapterView(book: b, player: player, store: store) }
             .task {
-                if store.sourceActive && books.isEmpty {
-                    if !categories.contains(where: { $0.0 == selectedCategory }) { selectedCategory = categories[0].0 }
-                    await loadCategory(categories[0].1)
+                if store.sourceActive && books.isEmpty, let first = categories.first {
+                    if !categories.contains(where: { $0.0 == selectedCategory }) { selectedCategory = first.0 }
+                    await loadCategory(first.1)
                 }
             }
             .onChange(of: store.sourceContent) { _, _ in
                 // 导入/切换/清除源：旧源书单立即失效，按新源重新加载推荐
                 books = []; msg = ""; suggestions = []; loading = false
-                if store.sourceActive {
-                    selectedCategory = categories[0].0
-                    Task { await loadCategory(categories[0].1) }
+                if store.sourceActive, let first = categories.first {
+                    selectedCategory = first.0
+                    Task { await loadCategory(first.1) }
                 }
             }
             .sheet(isPresented: $showSourceManage) {
@@ -1679,24 +2224,11 @@ struct RecommendView: View {
         }
         return out
     }
-    func loadCategory(_ path: String) async {
+    func loadCategory(_ template: String) async {
         guard store.sourceActive else { return } // 未导入源不请求接口
         loading = true
-        if store.sourceKind == .yuetingba {
-            if let list = await fetchYuetingbaBooks("http://yuetingba.cn" + path) {
-                books = list
-                msg = books.isEmpty ? "暂无书单" : ""
-            } else {
-                msg = "加载失败，检查网络"
-            }
-            loading = false
-            return
-        }
-        let req = apiRequest(path)
-        if let (data, _) = try? await URLSession.shared.data(for: req),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let list = obj["data"] as? [[String: Any]] {
-            books = parseBooks(list)
+        if let list = await fetchExploreBooks(template: template) {
+            books = list
             msg = books.isEmpty ? "暂无书单" : ""
         } else {
             msg = "加载失败，检查网络"
@@ -1709,29 +2241,8 @@ struct RecommendView: View {
         guard !kw.isEmpty else { return }
         store.addSearch(kw)
         loading = true
-        if store.sourceKind == .yuetingba {
-            var comps = URLComponents(string: "http://yuetingba.cn/Search")!
-            comps.queryItems = [URLQueryItem(name: "type", value: "1"),
-                                URLQueryItem(name: "name", value: kw),
-                                URLQueryItem(name: "pageIndex", value: "1")]
-            if let url = comps.url, let list = await fetchYuetingbaBooks(url.absoluteString) {
-                books = list
-                selectedCategory = ""
-                msg = books.isEmpty ? "没搜到" : ""
-            } else {
-                msg = "搜索失败，检查网络"
-            }
-            loading = false
-            return
-        }
-        var req = apiRequest("/listening-api/search")
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["keyword": kw, "page": 1])
-        if let (data, _) = try? await URLSession.shared.data(for: req),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let results = obj["results"] as? [[String: Any]] {
-            books = parseBooks(results)
+        if let list = await fetchSearchBooks(keyword: kw) {
+            books = list
             selectedCategory = ""
             msg = books.isEmpty ? "没搜到" : ""
         } else {
@@ -1939,7 +2450,7 @@ struct ChapterView: View {
                                 store.toggleShelf(book)
                             }
                             .buttonStyle(.borderedProminent).tint(TBStyle.accent).foregroundStyle(TBStyle.onAccent)
-                            ShareLink(item: "\(book.title) \(book.id.hasPrefix("ytb:") ? "http://yuetingba.cn" : "https://tingyoufm.com")") {
+                            ShareLink(item: book.id.hasPrefix("http") ? "\(book.title) \(book.id)" : book.title) {
                                 Image(systemName: "square.and.arrow.up")
                             }.buttonStyle(.bordered).tint(TBStyle.accent)
                         }
@@ -1980,7 +2491,7 @@ struct ChapterView: View {
     func load() async {
         guard store.sourceActive else { loadingChapters = false; return }
         loadingChapters = true
-        chapters = await fetchChapters(book.id)
+        chapters = await fetchChapters(book)
         loadingChapters = false
         store.updateKnown(bookId: book.id, count: chapters.count)
     }
@@ -2441,7 +2952,7 @@ struct PlayerView: View {
                         }
                         Spacer(minLength: 0)
                         Menu {
-                            ShareLink(item: "\(book.title) \(book.id.hasPrefix("ytb:") ? "http://yuetingba.cn" : "https://tingyoufm.com")") {
+                            ShareLink(item: book.id.hasPrefix("http") ? "\(book.title) \(book.id)" : book.title) {
                                 Label("分享", systemImage: "square.and.arrow.up")
                             }
                             Button { player.downloadCurrent() } label: {
@@ -2659,7 +3170,7 @@ struct PlayerView: View {
                 }
                 .task {
                     if player.chapters.isEmpty, let book = player.book {
-                        sheetChapters = await fetchChapters(book.id)
+                        sheetChapters = await fetchChapters(book)
                     }
                 }
             }
