@@ -985,7 +985,7 @@ final class Store: ObservableObject {
                                           ? (parsedName.isEmpty ? "已导入源" : parsedName) : legacyName,
                                       content: legacyContent, importedAt: Date())
                 sources = [item]
-                currentSourceId = item.isValid ? item.id : 
+                currentSourceId = item.isValid ? item.id : ""
             }
         }
         if let cur = currentSource, cur.isValid {
