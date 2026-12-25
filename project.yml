@@ -5,13 +5,7 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "26.0"
-    sources:
-      - path: TingBook
-        excludes: ["**/*.entitlements"]
-    resources: [TingBook/TingBook.entitlements]
-    dependencies:
-      - target: TingBookWidget
-        embed: true
+    sources: [TingBook]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tingbook.app
@@ -21,7 +15,6 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
-        CODE_SIGN_ENTITLEMENTS: TingBook/TingBook.entitlements
         MARKETING_VERSION: "1.0.0"
         CURRENT_PROJECT_VERSION: "1"
     info:
@@ -30,10 +23,6 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UIBackgroundModes: [audio]
-        NSSupportsLiveActivities: true
-        CFBundleURLTypes:
-          - CFBundleURLName: com.tingbook.app
-            CFBundleURLSchemes: [tingbook]
         CADisableMinimumFrameDurationOnPhone: true
         CFBundleDisplayName: "听书"
         CFBundleName: "听书"
@@ -45,31 +34,3 @@ targets:
             CFBundleTypeRole: Viewer
             LSHandlerRank: Alternate
             LSItemContentTypes: [public.json, public.plain-text, public.text, public.data]
-  TingBookWidget:
-    type: app-extension
-    platform: iOS
-    deploymentTarget: "26.0"
-    sources:
-      - path: TingBookWidget
-        excludes: ["**/*.entitlements"]
-      - path: TingBook/TingBookActivityAttributes.swift
-      - path: TingBook/TingBookIntents.swift
-    resources: [TingBookWidget/TingBookWidget.entitlements]
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.tingbook.app.widget
-        GENERATE_INFOPLIST_FILE: YES
-        TARGETED_DEVICE_FAMILY: "1"
-        SKIP_INSTALL: YES
-        CODE_SIGN_ENTITLEMENTS: TingBookWidget/TingBookWidget.entitlements
-        MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: "1"
-    info:
-      path: TingBookWidget/Info.plist
-      properties:
-        CFBundleShortVersionString: "$(MARKETING_VERSION)"
-        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        CFBundleDisplayName: "听书"
-        NSAppTransportSecurity: {NSAllowsArbitraryLoads: true}
-        NSExtension:
-          NSExtensionPointIdentifier: com.apple.widgetkit-extension
