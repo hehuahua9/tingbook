@@ -980,6 +980,63 @@ func deletePrecache(bookId: String, chapterId: Int) {
     try? FileManager.default.removeItem(at: precacheFileURL(bookId: bookId, chapterId: chapterId))
 }
 
+// MARK: - 存储空间统计（真实文件大小，不估算造假）
+
+func cachesDir() -> URL {
+    FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        ?? FileManager.default.temporaryDirectory
+}
+/// 递归统计目录真实占用字节
+func directoryBytes(_ dir: URL) -> Int {
+    let fm = FileManager.default
+    guard let en = fm.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else { return 0 }
+    var total = 0
+    for case let url as URL in en {
+        let v = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        if v?.isRegularFile == true { total += v?.fileSize ?? 0 }
+    }
+    return total
+}
+/// 听书占用：Documents + Caches 真实统计
+func appStorageBytes() -> Int { directoryBytes(documentsDir()) + directoryBytes(cachesDir()) }
+/// 手动下载占用：Documents 根目录 .m4a（不含集数缓存子目录）
+func manualDownloadBytes() -> Int {
+    let fm = FileManager.default
+    let files = (try? fm.contentsOfDirectory(atPath: documentsDir().path)) ?? []
+    return files.filter { $0.hasSuffix(".m4a") }.reduce(0) { sum, name in
+        let attrs = try? fm.attributesOfItem(atPath: documentsDir().appendingPathComponent(name).path)
+        return sum + ((attrs?[.size] as? NSNumber)?.intValue ?? 0)
+    }
+}
+/// 音频缓存开关（默认开）：关=不缓存当前集/下一集
+func audioCacheEnabled() -> Bool {
+    UserDefaults.standard.object(forKey: "audioCacheEnabled") as? Bool ?? true
+}
+/// 音频缓存上限字节（设置可选 200MB/500MB/1GB/2GB，默认 500MB）
+func audioCacheLimitBytes() -> Int {
+    let mb = UserDefaults.standard.object(forKey: "audioCacheLimitMB") as? Int ?? 500
+    return max(mb, 1) * 1024 * 1024
+}
+/// 音频缓存超上限时删最旧的（听过的优先被清）；keep 指定的正在播文件不删，
+/// 即使它本身超过上限也保留（正在使用，不打断播放）。
+func prunePrecacheToLimit(keeping keep: URL? = nil) {
+    let limit = audioCacheLimitBytes()
+    var total = precacheBytes()
+    guard total > limit else { return }
+    let fm = FileManager.default
+    let files = ((try? fm.contentsOfDirectory(atPath: precacheDir().path)) ?? []).map { name -> (url: URL, size: Int, modified: Date) in
+        let url = precacheDir().appendingPathComponent(name)
+        let attrs = try? fm.attributesOfItem(atPath: url.path)
+        return (url, (attrs?[.size] as? NSNumber)?.intValue ?? 0,
+                (attrs?[.modificationDate] as? Date) ?? .distantPast)
+    }.sorted { $0.modified < $1.modified } // 最旧在前
+    for f in files {
+        if total <= limit { break }
+        if let keep, f.url.path == keep.path { continue }
+        if (try? fm.removeItem(at: f.url)) != nil { total -= f.size }
+    }
+}
+
 // MARK: - Cover image cache / downsampling / dominant color
 
 /// 封面图缓存 + 降采样：列表小图只解码小尺寸，避免大图反复解码卡顿
@@ -1012,6 +1069,16 @@ final class CoverImageLoader: @unchecked Sendable { // NSCache+锁保护，可�
             disk += ((try? fm.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.intValue ?? 0
         }
         return mem + disk + URLCache.shared.currentDiskUsage
+    }
+    /// 图片缓存真实磁盘占用（封面磁盘缓存 + URLCache 磁盘缓存，不含内存估算）
+    var diskCacheBytes: Int {
+        var disk = 0
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: diskDir.path)) ?? [] {
+            let path = diskDir.appendingPathComponent(name).path
+            disk += ((try? fm.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.intValue ?? 0
+        }
+        return disk + URLCache.shared.currentDiskUsage
     }
     func clearCache() {
         cache.removeAllObjects()
@@ -1323,6 +1390,16 @@ final class Store: ObservableObject {
     @Published var autoResumeOnLaunch: Bool = UserDefaults.standard.bool(forKey: "autoResumeOnLaunch") {
         didSet { UserDefaults.standard.set(autoResumeOnLaunch, forKey: "autoResumeOnLaunch") }
     }
+    /// 音频缓存总开关（默认开）：关=不缓存当前集/下一集并清已有缓存（正在播保留）
+    @Published var audioCacheEnabled: Bool =
+        UserDefaults.standard.object(forKey: "audioCacheEnabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(audioCacheEnabled, forKey: "audioCacheEnabled") }
+    }
+    /// 音频缓存上限 MB：200/500/1024/2048，默认 500，超限删最旧缓存
+    @Published var audioCacheLimitMB: Int =
+        UserDefaults.standard.object(forKey: "audioCacheLimitMB") as? Int ?? 500 {
+        didSet { UserDefaults.standard.set(audioCacheLimitMB, forKey: "audioCacheLimitMB") }
+    }
     /// 本集快结束时提前缓存下一集（默认开）：剩余约 60 秒且进度过 90% 时
     /// 后台下载下一集到预缓存，切集直接播本地文件，弱网不断播。
     @Published var preloadNextEnabled: Bool =
@@ -1445,6 +1522,8 @@ final class Store: ObservableObject {
         var fontSizeLevel: Int?
         var autoResumeOnLaunch: Bool?
         var preloadNextEnabled: Bool?
+        var audioCacheEnabled: Bool?
+        var audioCacheLimitMB: Int?
     }
     struct BackupResume: Codable {
         var book: Book?
@@ -1496,7 +1575,8 @@ final class Store: ObservableObject {
                 showEpisodeInNowPlaying: showEpisodeInNowPlaying,
                 downloadWiFiOnly: downloadWiFiOnly, appearanceMode: appearanceMode,
                 fontSizeLevel: fontSizeLevel, autoResumeOnLaunch: autoResumeOnLaunch,
-                preloadNextEnabled: preloadNextEnabled),
+                preloadNextEnabled: preloadNextEnabled,
+                audioCacheEnabled: audioCacheEnabled, audioCacheLimitMB: audioCacheLimitMB),
             resume: BackupResume(
                 book: resumeBook,
                 chapterId: defaults.object(forKey: "lastChapterId") as? Int,
@@ -1569,6 +1649,8 @@ final class Store: ObservableObject {
             if let v = s.fontSizeLevel { fontSizeLevel = min(max(v, 0), 2) }
             if let v = s.autoResumeOnLaunch { autoResumeOnLaunch = v }
             if let v = s.preloadNextEnabled { preloadNextEnabled = v }
+            if let v = s.audioCacheEnabled { audioCacheEnabled = v }
+            if let v = s.audioCacheLimitMB { audioCacheLimitMB = [200, 500, 1024, 2048].contains(v) ? v : 500 }
         }
         if let r = backup.resume {
             let defaults = UserDefaults.standard
@@ -1971,7 +2053,7 @@ final class Player: ObservableObject {
                 }
             }
             // 提前缓存下一集：剩余约 60 秒且进度过 90%（取较晚者，短集不误触发）
-            if self.playing, self.store?.preloadNextEnabled ?? true {
+            if self.playing, audioCacheEnabled(), self.store?.preloadNextEnabled ?? true {
                 let chDur = self.chapters.indices.contains(self.index) ? self.chapters[self.index].duration : 0
                 let effDur = (d.isFinite && d > 0) ? d : chDur
                 if effDur > 0, self.current > 5,
@@ -2105,6 +2187,22 @@ final class Player: ObservableObject {
         currentCacheTask = nil
         currentCacheKey = ""
     }
+    /// 当前集的音频缓存文件（正在播的这集，清理时保留不打断播放）
+    func currentEpisodeCacheURL() -> URL? {
+        guard let book, currentChapterId > 0 else { return nil }
+        return precacheFileURL(bookId: book.id, chapterId: currentChapterId)
+    }
+    /// 清除音频缓存：取消在途缓存任务，删当前集+下一集缓存文件，
+    /// 但保留正在播的这集文件；手动下载不在缓存目录，不受影响。
+    func clearAudioCache() {
+        cancelCurrentCache()
+        cancelPreload(clearFiles: false)
+        cleanupPrecache(keeping: currentEpisodeCacheURL())
+    }
+    /// 音频缓存超上限删最旧（正在播的保留）
+    func enforceAudioCacheLimit() {
+        prunePrecacheToLimit(keeping: currentEpisodeCacheURL())
+    }
     /// 集数缓存只留当前集 + 下一集（提前缓存目标）：听完自动切集、手动切集/换书后
     /// 立即删掉之前听过的集缓存。正在播的当前集不删；手动下载不在缓存目录，不受影响。
     func pruneEpisodeCache(extraKeep: [URL] = []) {
@@ -2139,7 +2237,7 @@ final class Player: ObservableObject {
     /// 不影响正在播的流；已下载/已缓存不重复下；尊重仅 Wi-Fi 下载；失败静默，
     /// 下次仍在线播。缓存完成后只留当前集 + 下一集，正在播的这集不删。
     func cacheCurrentEpisode(book: Book, chapter: Chapter, remoteURL: URL) {
-        guard store?.sourceActive == true else { return }
+        guard store?.sourceActive == true, audioCacheEnabled() else { return }
         let key = "\(book.id)|\(chapter.id)"
         guard currentCacheKey != key else { return } // 同一集只触发一次，失败不反复重试
         if FileManager.default.fileExists(atPath: localFileURL(bookId: book.id, chapterId: chapter.id).path) { return }
@@ -2157,6 +2255,7 @@ final class Player: ObservableObject {
                 // 已切走才写完的旧集缓存：按当前集 + 下一集清理，听过的立即删
                 guard self.currentCacheKey == key else { self.pruneEpisodeCache(); return }
                 self.pruneEpisodeCache(extraKeep: [dest])
+                self.enforceAudioCacheLimit() // 超上限删最旧，正在播的保留
             }
         }
     }
@@ -2165,7 +2264,7 @@ final class Player: ObservableObject {
     /// 正常切集仍走原流程（重新取播放地址在线播），signed URL 过期也无碍——
     /// 缓存的是音频文件本身。m3u8 播放列表无法整集缓存，跳过。
     func maybePreloadNext() {
-        guard store?.sourceActive == true, store?.preloadNextEnabled ?? true,
+        guard store?.sourceActive == true, audioCacheEnabled(), store?.preloadNextEnabled ?? true,
               let book, index + 1 < chapters.count else { return }
         let next = chapters[index + 1]
         let key = "\(book.id)|\(next.id)"
@@ -2186,6 +2285,7 @@ final class Player: ObservableObject {
                       self.book?.id == bookId else { self.pruneEpisodeCache(); return }
                 // 只留正在播的当前集与刚预缓存好的下一集
                 self.pruneEpisodeCache(extraKeep: [dest])
+                self.enforceAudioCacheLimit() // 超上限删最旧（下一集超限会被删），正在播的保留
             }
         }
     }
@@ -2758,6 +2858,13 @@ struct PressScaleButtonStyle: ButtonStyle {
     }
 }
 
+/// 推荐页统一导航路径：搜索结果与选集都走同一条 value 导航，
+/// 避免 isPresented 与 value 两种 destination 混用时点书多跳/重影。
+enum RecommendRoute: Hashable {
+    case search(String)
+    case book(Book)
+}
+
 struct RecommendView: View {
     @ObservedObject var player: Player
     @ObservedObject var store: Store
@@ -2770,8 +2877,7 @@ struct RecommendView: View {
     @State var suggestTask: Task<Void, Never>?
     @FocusState var searchFocused: Bool
     @State var showSourceManage = false
-    @State var showSearchResults = false
-    @State var searchKeyword = ""
+    @State var navPath: [RecommendRoute] = []
     @State var didSilentRefreshKey = ""
     init(player: Player, store: Store) {
         _player = ObservedObject(wrappedValue: player)
@@ -2786,7 +2892,7 @@ struct RecommendView: View {
     /// 推荐分类完全来自导入源的 exploreUrl；源里没写分类就只显示搜索
     var categories: [(String, String)] { store.exploreCategories }
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             VStack(spacing: 12) {
                 PageTitle(title: "推荐")
                 if !store.sourceActive {
@@ -2945,7 +3051,7 @@ struct RecommendView: View {
                 if loading && books.isEmpty {
                     SkeletonBookList()
                 } else {
-                    List(books) { b in NavigationLink(value: b) { BookRow(b: b) } }
+                    List(books) { b in NavigationLink(value: RecommendRoute.book(b)) { BookRow(b: b) } }
                         .listStyle(.plain)
                         .transition(.opacity)
                         .animation(.spring(response: 0.45, dampingFraction: 0.85), value: books.map { $0.id })
@@ -2960,9 +3066,13 @@ struct RecommendView: View {
             .animation(.spring(response: 0.4, dampingFraction: 0.88), value: store.searchHistory)
             .animation(.easeInOut(duration: 0.3), value: loading)
             .navigationBarHidden(true)
-            .navigationDestination(for: Book.self) { b in ChapterView(book: b, player: player, store: store) }
-            .navigationDestination(isPresented: $showSearchResults) {
-                SearchResultsView(initialKeyword: searchKeyword, player: player, store: store)
+            .navigationDestination(for: RecommendRoute.self) { route in
+                switch route {
+                case .search(let kw):
+                    SearchResultsView(initialKeyword: kw, player: player, store: store)
+                case .book(let b):
+                    ChapterView(book: b, player: player, store: store)
+                }
             }
             .task {
                 // 冷启动：已有缓存先显示，只后台静默刷新一次（同源同分类不重复请求）；
@@ -3068,8 +3178,8 @@ struct RecommendView: View {
         keyword = kw
         store.addSearch(kw)
         suggestions = []; searchFocused = false; dismissKeyboard()
-        searchKeyword = kw
-        showSearchResults = true
+        // 只 push 一次：已在同一搜索页时不重复入栈
+        if navPath.last != .search(kw) { navPath.append(.search(kw)) }
     }
 }
 
@@ -3134,7 +3244,7 @@ struct SearchResultsView: View {
                 }
                 Spacer()
             } else {
-                List(results) { b in NavigationLink(value: b) { BookRow(b: b) } }
+                List(results) { b in NavigationLink(value: RecommendRoute.book(b)) { BookRow(b: b) } }
                     .listStyle(.plain)
                     .scrollDismissesKeyboard(.interactively)
             }
@@ -3479,7 +3589,7 @@ struct ChapterView: View {
                     Button { play(idx) } label: {
                         Label("继续听：\(last.chapterTitle)", systemImage: "play.circle.fill")
                             .lineLimit(1).frame(maxWidth: .infinity)
-                    }.buttonStyle(.borderedProminent)
+                    }.buttonStyle(.borderedProminent).tint(TBStyle.accent).foregroundStyle(TBStyle.onAccent)
                 }
                 ChapterPickerView(book: book, chapters: chapters, player: player, store: store, scrollProxy: proxy, onPlay: { play($0) }, isLoading: loadingChapters)
             }.padding()
@@ -3606,46 +3716,15 @@ struct ShelfView: View {
 
 // MARK: - Settings
 
-/// 设置页：播放 / 下载与缓存 / 外观 三组，全部持久化并接真实逻辑
+/// 设置页：播放 / 下载与缓存（存储空间二级页）/ 外观 三组，全部持久化并接真实逻辑
 struct SettingsView: View {
     @ObservedObject var player: Player
     @ObservedObject var store: Store
-    @State var downloadBytes = 0
-    @State var coverBytes = 0
-    @State var showClearConfirm = false
-    @State var clearMsg = ""
     @State var showClearSearchConfirm = false
     @State var pendingBackup: Store.TingBookBackup?
     @State var showImportConfirm = false
     @State var backupMsg = ""
     @State var showBackupMsg = false
-    func fmtBytes(_ n: Int) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
-    }
-    func refreshSizes() {
-        let fm = FileManager.default
-        let files = (try? fm.contentsOfDirectory(atPath: documentsDir().path)) ?? []
-        downloadBytes = files.filter { $0.hasSuffix(".m4a") }.reduce(0) { sum, name in
-            let attrs = try? fm.attributesOfItem(atPath: documentsDir().appendingPathComponent(name).path)
-            return sum + ((attrs?[.size] as? NSNumber)?.intValue ?? 0)
-        }
-        downloadBytes += precacheBytes() // 集数缓存（当前集/下一集）计入下载占用
-        coverBytes = CoverImageLoader.shared.cacheBytes + ChapterCache.cacheBytes // 含章节列表缓存
-    }
-    func clearCache() {
-        let fm = FileManager.default
-        let files = (try? fm.contentsOfDirectory(atPath: documentsDir().path)) ?? []
-        for name in files where name.hasSuffix(".m4a") {
-            try? fm.removeItem(at: documentsDir().appendingPathComponent(name))
-        }
-        cleanupPrecache() // 集数缓存（当前集/下一集）一并清掉
-        player.cancelCurrentCache()
-        player.cancelPreload(clearFiles: false) // 在途任务一并取消，免得清完又写回
-        CoverImageLoader.shared.clearCache()
-        ChapterCache.clear() // 章节列表缓存一并清掉
-        refreshSizes()
-        clearMsg = "已清理下载与封面缓存（书架、历史、书源保留）"
-    }
     func showBackup(_ m: String) { backupMsg = m; showBackupMsg = true }
     /// 导出备份：生成带日期的 JSON 文件，弹系统分享（可保存到「文件」/发送）
     func exportBackup() {
@@ -3729,36 +3808,25 @@ struct SettingsView: View {
                     Text("60 分钟").tag(60)
                     Text("本集结束").tag(-1)
                 }
-                Toggle("耳机断开自动暂停", isOn: $store.pauseOnHeadphoneDisconnect)
-                Toggle("锁屏显示集数", isOn: $store.showEpisodeInNowPlaying)
+                Toggle("耳机断开自动暂停", isOn: $store.pauseOnHeadphoneDisconnect).tint(.green)
+                Toggle("锁屏显示集数", isOn: $store.showEpisodeInNowPlaying).tint(.green)
                     .onChange(of: store.showEpisodeInNowPlaying) { _, _ in
                         player.updateNowPlaying() // 立即刷新锁屏/灵动岛标题
                     }
-                Toggle("启动自动续播", isOn: $store.autoResumeOnLaunch)
-                Toggle("音量均衡", isOn: $store.volumeBalance)
-                Toggle("提前缓存下一集", isOn: $store.preloadNextEnabled)
+                Toggle("启动自动续播", isOn: $store.autoResumeOnLaunch).tint(.green)
+                Toggle("音量均衡", isOn: $store.volumeBalance).tint(.green)
+                Toggle("提前缓存下一集", isOn: $store.preloadNextEnabled).tint(.green)
                     .onChange(of: store.preloadNextEnabled) { _, enabled in
                         if !enabled { player.cancelPreload(clearFiles: false) } // 只停预缓存任务，已缓存的当前集/下一集保留，听过的照常删
                     }
             }
             Section("下载与缓存") {
-                Toggle("下载只用 Wi-Fi", isOn: $store.downloadWiFiOnly)
-                HStack {
-                    Text("下载占用")
-                    Spacer()
-                    Text(fmtBytes(downloadBytes)).foregroundStyle(.secondary)
+                NavigationLink {
+                    StorageView(player: player, store: store)
+                } label: {
+                    Label("存储空间", systemImage: "internaldrive")
                 }
-                HStack {
-                    Text("封面缓存占用")
-                    Spacer()
-                    Text(fmtBytes(coverBytes)).foregroundStyle(.secondary)
-                }
-                Button(role: .destructive) { showClearConfirm = true } label: {
-                    Text("清理缓存")
-                }
-                if !clearMsg.isEmpty {
-                    Text(clearMsg).font(.caption).foregroundStyle(.secondary)
-                }
+                Toggle("下载只用 Wi-Fi", isOn: $store.downloadWiFiOnly).tint(.green)
             }
             Section("外观") {
                 Picker("外观模式", selection: $store.appearanceMode) {
@@ -3793,13 +3861,6 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("设置")
-        .onAppear { refreshSizes() }
-        .alert("清理缓存？", isPresented: $showClearConfirm) {
-            Button("清理", role: .destructive) { clearCache() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("将删除全部已下载音频和封面缓存；书架、历史和书源保留。")
-        }
         .alert("清除搜索历史？", isPresented: $showClearSearchConfirm) {
             Button("清除", role: .destructive) { store.searchHistory = [] }
             Button("取消", role: .cancel) {}
@@ -3813,6 +3874,195 @@ struct SettingsView: View {
             Text("将用备份覆盖当前书架（\(pendingBackup?.shelf?.count ?? 0) 本）、历史、书源（\(pendingBackup?.sources?.count ?? 0) 个）、设置、续播记录和统计。当前播放会停止。")
         }
         .alert(backupMsg, isPresented: $showBackupMsg) { Button("好", role: .cancel) {} }
+    }
+}
+
+/// 存储空间页（设置 → 下载与缓存 → 存储空间）：照 Antunes 样式适配听书，
+/// 全部真实数据：iPhone 卷容量、听书占用、图片/音频/章节缓存、手动下载。
+struct StorageView: View {
+    @ObservedObject var player: Player
+    @ObservedObject var store: Store
+    @State var totalBytes = 0
+    @State var freeBytes = 0
+    @State var appBytes = 0
+    @State var imageBytes = 0
+    @State var audioBytes = 0
+    @State var chapterBytes = 0
+    @State var manualBytes = 0
+    @State var showClearImage = false
+    @State var showClearAudio = false
+    @State var showClearChapter = false
+    func fmtBytes(_ n: Int) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+    }
+    var usedBytes: Int { max(totalBytes - freeBytes, 0) }
+    var otherUsedBytes: Int { max(usedBytes - appBytes, 0) }
+    func refresh() {
+        // 目录递归统计放后台，不卡页面打开
+        DispatchQueue.global(qos: .userInitiated).async {
+            let attrs = try? FileManager.default.attributesOfFileSystem(forPath: documentsDir().path)
+            let total = (attrs?[.systemSize] as? NSNumber)?.intValue ?? 0
+            let free = (attrs?[.systemFreeSize] as? NSNumber)?.intValue ?? 0
+            let app = appStorageBytes()
+            let image = CoverImageLoader.shared.diskCacheBytes
+            let audio = precacheBytes()
+            let chapter = ChapterCache.cacheBytes
+            let manual = manualDownloadBytes()
+            DispatchQueue.main.async {
+                totalBytes = total; freeBytes = free; appBytes = app
+                imageBytes = image; audioBytes = audio
+                chapterBytes = chapter; manualBytes = manual
+            }
+        }
+    }
+    @ViewBuilder
+    func card<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 0) { content() }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 18).padding(.vertical, 6)
+            .background(Color(.secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: TBStyle.cardRadius, style: .continuous))
+    }
+    func headerRow(_ icon: String, _ title: String, _ bytes: Int) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: icon).font(.system(size: 22)).foregroundStyle(.red).frame(width: 28)
+            Text(title)
+            Spacer()
+            Text(fmtBytes(bytes)).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 14)
+    }
+    func clearRow(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(role: .destructive, action: action) {
+            Text(title).foregroundStyle(.red)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 14)
+                .contentShape(Rectangle())
+        }
+    }
+    func footnote(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary)
+            .padding(.horizontal, 6).padding(.top, -8)
+    }
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                // 顶部：iPhone 总容量
+                card {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("iPhone").font(.headline)
+                        Spacer()
+                        Text(totalBytes > 0 ? "已用 \(fmtBytes(usedBytes))，共 \(fmtBytes(totalBytes))" : "读取中…")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 14).padding(.bottom, 12)
+                    GeometryReader { geo in
+                        let total = max(Double(totalBytes), 1)
+                        let appW = appBytes > 0 ? max(geo.size.width * CGFloat(Double(appBytes) / total), 3) : 0
+                        let otherW = max(geo.size.width * CGFloat(Double(otherUsedBytes) / total) - appW, 0)
+                        HStack(spacing: 0) {
+                            Color.red.frame(width: appW)
+                            Color.secondary.opacity(0.55).frame(width: otherW)
+                            Color.primary.opacity(0.12)
+                        }
+                    }
+                    .frame(height: 14)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    HStack(spacing: 18) {
+                        Label("听书", systemImage: "circle.fill").foregroundStyle(.secondary)
+                            .labelStyle(LegendLabelStyle(color: .red))
+                        Label("其他已用", systemImage: "circle.fill").foregroundStyle(.secondary)
+                            .labelStyle(LegendLabelStyle(color: Color.secondary.opacity(0.55)))
+                        Label("可用", systemImage: "circle.fill").foregroundStyle(.secondary)
+                            .labelStyle(LegendLabelStyle(color: Color.primary.opacity(0.25)))
+                    }
+                    .font(.caption)
+                    .padding(.top, 10).padding(.bottom, 14)
+                }
+                // 听书占用
+                card {
+                    HStack {
+                        Text("听书占用")
+                        Spacer()
+                        Text(fmtBytes(appBytes)).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 16)
+                }
+                // 图片缓存
+                card {
+                    headerRow("photo.on.rectangle.angled", "图片缓存", imageBytes)
+                    Divider().padding(.leading, 42)
+                    clearRow("清除图片缓存") { showClearImage = true }
+                }
+                footnote("封面图片缓存，清除后需要联网重新获取。")
+                // 音频缓存
+                card {
+                    headerRow("music.note", "音频缓存", audioBytes)
+                    Divider().padding(.leading, 42)
+                    Toggle("音频缓存", isOn: $store.audioCacheEnabled).tint(.green)
+                        .padding(.vertical, 10)
+                        .onChange(of: store.audioCacheEnabled) { _, enabled in
+                            if !enabled { player.clearAudioCache(); refresh() } // 关：清已有缓存，正在播保留
+                        }
+                    Divider()
+                    Picker("上限", selection: $store.audioCacheLimitMB) {
+                        Text("200 MB").tag(200)
+                        Text("500 MB").tag(500)
+                        Text("1 GB").tag(1024)
+                        Text("2 GB").tag(2048)
+                    }
+                    .tint(.red)
+                    .padding(.vertical, 6)
+                    .onChange(of: store.audioCacheLimitMB) { _, _ in
+                        player.enforceAudioCacheLimit() // 超上限立即删最旧
+                        refresh()
+                    }
+                    Divider()
+                    clearRow("清除音频缓存") { showClearAudio = true }
+                }
+                footnote("包括当前集缓存与提前缓存的下一集，不含手动下载。清除时会保留正在播放的音频。")
+                // 章节缓存
+                card {
+                    headerRow("list.bullet.rectangle", "章节缓存", chapterBytes)
+                    Divider().padding(.leading, 42)
+                    clearRow("清除章节缓存") { showClearChapter = true }
+                }
+                footnote("选集列表缓存，清除后打开选集需要联网重新加载。")
+                // 手动下载
+                card {
+                    headerRow("arrow.down.circle", "手动下载", manualBytes)
+                }
+                footnote("手动下载的集数在「我的 → 我的下载」里管理删除，不会被清除缓存删掉。")
+                Spacer(minLength: 90)
+            }
+            .padding(16)
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("存储空间")
+        .onAppear { refresh() }
+        .alert("清除图片缓存？", isPresented: $showClearImage) {
+            Button("清除", role: .destructive) { CoverImageLoader.shared.clearCache(); refresh() }
+            Button("取消", role: .cancel) {}
+        } message: { Text("将清除全部封面图片缓存，之后需要联网重新获取。") }
+        .alert("清除音频缓存？", isPresented: $showClearAudio) {
+            Button("清除", role: .destructive) { player.clearAudioCache(); refresh() }
+            Button("取消", role: .cancel) {}
+        } message: { Text("将清除当前集与下一集的音频缓存（正在播放的保留），不含手动下载。") }
+        .alert("清除章节缓存？", isPresented: $showClearChapter) {
+            Button("清除", role: .destructive) { ChapterCache.clear(); refresh() }
+            Button("取消", role: .cancel) {}
+        } message: { Text("将清除全部选集列表缓存，之后打开选集需要联网重新加载。") }
+    }
+}
+
+/// 存储空间图例：小圆点 + 文字
+struct LegendLabelStyle: LabelStyle {
+    let color: Color
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 5) {
+            configuration.icon.font(.system(size: 7)).foregroundStyle(color)
+            configuration.title
+        }
     }
 }
 
@@ -4108,6 +4358,8 @@ struct PlayerView: View {
     @State var sheetAppeared = false
     @State var outputName = "iPhone"
     @State var outputIsHeadphones = false
+    @State var showCustomSleep = false
+    @State var customSleepText = ""
     /// 当前音频输出设备名，路由变化时刷新；照 Apple Music 左下角：
     /// 本机扬声器显示手机图标 +「iPhone」，外接耳机/蓝牙显示耳机图标 + 设备名
     func refreshOutputName() {
@@ -4151,6 +4403,12 @@ struct PlayerView: View {
             return "定时：剩余 \(remain) 分钟"
         }
         return "定时：\(player.sleepMinutes) 分钟"
+    }
+    /// 自定义定时输入校验：1-600 分钟
+    var customSleepMinutes: Int? {
+        guard let m = Int(customSleepText.trimmingCharacters(in: .whitespaces)),
+              (1...600).contains(m) else { return nil }
+        return m
     }
     /// 二级菜单时长项（当前选中打勾，选中立即生效）
     @ViewBuilder func sleepOptionButton(_ minutes: Int) -> some View {
@@ -4393,6 +4651,20 @@ struct PlayerView: View {
                                 sleepOptionButton(30)
                                 sleepOptionButton(60)
                                 sleepOptionButton(-1)
+                                Button {
+                                    // 当前是自定义时长时预填，方便改；菜单收起后再弹输入框，避免弹窗被菜单吞掉
+                                    customSleepText = (player.sleepMinutes > 0 && ![15, 30, 60].contains(player.sleepMinutes))
+                                        ? "\(player.sleepMinutes)" : ""
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                        showCustomSleep = true
+                                    }
+                                } label: {
+                                    if player.sleepMinutes > 0 && ![15, 30, 60].contains(player.sleepMinutes) {
+                                        Label("自定义（\(player.sleepMinutes) 分钟）…", systemImage: "checkmark")
+                                    } else {
+                                        Label("自定义…", systemImage: "pencil")
+                                    }
+                                }
                             } label: {
                                 Label("定时关闭", systemImage: "moon.zzz")
                             }
@@ -4523,6 +4795,17 @@ struct PlayerView: View {
             }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+        }
+        .alert("自定义定时", isPresented: $showCustomSleep) {
+            TextField("分钟数（1-600）", text: $customSleepText)
+                .keyboardType(.numberPad)
+            Button("取消", role: .cancel) {}
+            Button("开启") {
+                if let minutes = customSleepMinutes { player.setSleep(minutes) }
+            }
+            .disabled(customSleepMinutes == nil)
+        } message: {
+            Text("输入 1-600 分钟，到时自动暂停播放。")
         }
     }
 }
