@@ -2,8 +2,12 @@ import WidgetKit
 import ActivityKit
 import SwiftUI
 import UIKit
+import AppIntents
 
-// MARK: - 桌面小组件（只读显示 + 点开 App；播放控制走锁屏/灵动岛，避免扩展进程抢音频）
+// MARK: - 桌面/锁屏小组件（显示 + 播放/暂停/下一集按钮 + 点开 App）
+// 按钮走 AudioPlaybackIntent（TogglePlayIntent/NextEpisodeIntent，共享文件
+// TingBookIntents.swift），系统在主 App 进程后台执行，不打开 App、
+// 扩展进程不抢音频。
 // 数据由主 App 通过 App Group 共享 UserDefaults 同步：
 // 书名/章节名/集数/封面 URL/播放状态/进度/时长/更新时间。
 // App Group 未授权（签名未勾选）时读不到数据，显示空状态，不崩溃。
@@ -20,6 +24,8 @@ struct TingBookEntry: TimelineEntry {
     var playing: Bool = false
     var current: Double = 0
     var duration: Double = 0
+    var startDate: Date? = nil // 播放时按倍速折算的起止时间，进度由系统自动推进
+    var endDate: Date? = nil
     var hasRecord: Bool { !bookTitle.isEmpty }
 }
 
@@ -34,7 +40,12 @@ struct TingBookProvider: TimelineProvider {
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<TingBookEntry>) -> Void) {
         var entry = readEntry()
-        // 有封面 URL 时异步下载封面图再刷新时间线；失败就用占位图，不阻塞太久
+        // 封面优先读 App Group 缓存文件（主 App 同步时已下载），不联网；
+        // 缓存没有/对不上当前封面 URL 时才异步下载并回写缓存，失败用占位图。
+        if entry.coverData != nil {
+            completion(Timeline(entries: [entry], policy: .never))
+            return
+        }
         guard entry.hasRecord, let url = URL(string: entry.coverURL),
               url.scheme == "http" || url.scheme == "https" else {
             completion(Timeline(entries: [entry], policy: .never))
@@ -45,25 +56,44 @@ struct TingBookProvider: TimelineProvider {
         URLSession.shared.dataTask(with: req) { data, _, _ in
             if let data, UIImage(data: data) != nil {
                 entry.coverData = data
+                if let file = Self.coverCacheURL() {
+                    try? data.write(to: file, options: .atomic)
+                    UserDefaults(suiteName: appGroupId)?.set(entry.coverURL, forKey: "widget.coverFileURL")
+                }
             }
             completion(Timeline(entries: [entry], policy: .never))
         }.resume()
+    }
+
+    static func coverCacheURL() -> URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupId)?
+            .appendingPathComponent("widget-cover.img")
     }
 
     private func readEntry() -> TingBookEntry {
         guard let d = UserDefaults(suiteName: appGroupId) else {
             return TingBookEntry(date: Date())
         }
+        let coverURL = d.string(forKey: "widget.coverURL") ?? ""
+        var coverData: Data? = nil
+        if d.string(forKey: "widget.coverFileURL") == coverURL, !coverURL.isEmpty,
+           let file = Self.coverCacheURL() {
+            coverData = try? Data(contentsOf: file)
+        }
+        let startAt = d.double(forKey: "widget.startAt")
+        let endAt = d.double(forKey: "widget.endAt")
         return TingBookEntry(
             date: Date(),
             bookTitle: d.string(forKey: "widget.bookTitle") ?? "",
             chapterTitle: d.string(forKey: "widget.chapterTitle") ?? "",
             episode: d.integer(forKey: "widget.episode"),
-            coverURL: d.string(forKey: "widget.coverURL") ?? "",
-            coverData: nil,
+            coverURL: coverURL,
+            coverData: coverData,
             playing: d.bool(forKey: "widget.playing"),
             current: d.double(forKey: "widget.current"),
-            duration: d.double(forKey: "widget.duration")
+            duration: d.double(forKey: "widget.duration"),
+            startDate: startAt > 0 ? Date(timeIntervalSince1970: startAt) : nil,
+            endDate: endAt > startAt ? Date(timeIntervalSince1970: endAt) : nil
         )
     }
 }
@@ -74,19 +104,36 @@ struct TingBookWidgetView: View {
 
     var body: some View {
         Group {
-            if entry.hasRecord {
-                if family == .systemMedium {
-                    mediumView
+            switch family {
+            case .accessoryRectangular: rectangularView
+            case .accessoryCircular: circularView
+            case .accessoryInline: inlineView
+            default:
+                if entry.hasRecord {
+                    if family == .systemMedium { mediumView } else { smallView }
                 } else {
-                    smallView
+                    emptyView
                 }
-            } else {
-                emptyView
             }
         }
         .containerBackground(for: .widget) {
-            LinearGradient(colors: [Color(white: 0.16), Color(white: 0.05)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            if family == .accessoryRectangular || family == .accessoryCircular
+                || family == .accessoryInline {
+                AccessoryWidgetBackground()
+            } else if let data = entry.coverData, let img = UIImage(data: data) {
+                // 封面模糊背景 + 深色罩，照播放页风格（黑白灰）
+                ZStack {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .blur(radius: 22)
+                        .scaleEffect(1.25)
+                    Color.black.opacity(0.55)
+                }
+            } else {
+                LinearGradient(colors: [Color(white: 0.16), Color(white: 0.05)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
         }
         .widgetURL(URL(string: "tingbook://open"))
     }
@@ -97,9 +144,7 @@ struct TingBookWidgetView: View {
             HStack(spacing: 8) {
                 cover(size: 44)
                 Spacer()
-                Image(systemName: entry.playing ? "waveform" : "pause.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.85))
+                toggleButton(size: 34, icon: 15)
             }
             Spacer(minLength: 0)
             Text(entry.bookTitle)
@@ -128,22 +173,97 @@ struct TingBookWidgetView: View {
                     .foregroundStyle(.white.opacity(0.7))
                     .lineLimit(2)
                 Spacer(minLength: 0)
-                HStack(spacing: 6) {
-                    Image(systemName: entry.playing ? "play.fill" : "pause.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text(entry.playing ? "播放中" : "已暂停")
-                        .font(.system(size: 12))
+                HStack(spacing: 10) {
+                    toggleButton(size: 36, icon: 16)
+                    Button(intent: NextEpisodeIntent()) {
+                        Image(systemName: "forward.end.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .background(Circle().fill(Color.white.opacity(0.18)))
+                    }
+                    .buttonStyle(.plain)
                     if entry.duration > 0 {
                         Text("\(timeText(entry.current)) / \(timeText(entry.duration))")
                             .font(.system(size: 12))
-                            .foregroundStyle(.white.opacity(0.6))
+                            .foregroundStyle(.white.opacity(0.65))
                     }
+                    Spacer(minLength: 0)
                 }
-                .foregroundStyle(.white.opacity(0.9))
                 progressBar
             }
             Spacer(minLength: 0)
         }
+    }
+
+    /// 播放/暂停按钮（AudioPlaybackIntent，主 App 后台执行不打开 App）
+    private func toggleButton(size: CGFloat, icon: CGFloat) -> some View {
+        Button(intent: TogglePlayIntent()) {
+            Image(systemName: entry.playing ? "pause.fill" : "play.fill")
+                .font(.system(size: icon, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: size, height: size)
+                .background(Circle().fill(Color.white.opacity(0.2)))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: 锁屏矩形：书名/集数/进度 + 暂停按钮
+    private var rectangularView: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.hasRecord ? entry.bookTitle : "听书")
+                    .font(.system(size: 14, weight: .semibold))
+                    .lineLimit(1)
+                Text(entry.hasRecord ? chapterText : "还没开始听")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if entry.hasRecord { progressBar }
+            }
+            Spacer(minLength: 0)
+            if entry.hasRecord {
+                Button(intent: TogglePlayIntent()) {
+                    Image(systemName: entry.playing ? "pause.fill" : "play.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 34, height: 34)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // MARK: 锁屏圆形：进度环 + 播放/暂停按钮
+    private var circularView: some View {
+        ZStack {
+            if entry.duration > 0 {
+                Gauge(value: min(max(entry.current, 0), entry.duration),
+                      in: 0...entry.duration) { EmptyView() }
+                    .gaugeStyle(.accessoryCircularCapacity)
+                    .tint(.white)
+            } else {
+                Circle().stroke(Color.white.opacity(0.3), lineWidth: 3)
+            }
+            if entry.hasRecord {
+                Button(intent: TogglePlayIntent()) {
+                    Image(systemName: entry.playing ? "pause.fill" : "play.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(width: 36, height: 36)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Image(systemName: "headphones")
+                    .font(.system(size: 15))
+            }
+        }
+    }
+
+    // MARK: 锁屏单行：状态 + 集数 + 书名
+    private var inlineView: some View {
+        Text(entry.hasRecord
+             ? "\(entry.playing ? "播放中" : "已暂停") · \(chapterText) · \(entry.bookTitle)"
+             : "听书 · 还没开始听")
+            .lineLimit(1)
     }
 
     private var emptyView: some View {
@@ -183,7 +303,16 @@ struct TingBookWidgetView: View {
 
     @ViewBuilder
     private var progressBar: some View {
-        if entry.duration > 0 {
+        if entry.playing, let start = entry.startDate, let end = entry.endDate, end > start {
+            // 播放时系统按起止时间（已按倍速折算）自动推进，不等下次同步
+            ProgressView(timerInterval: start...end, countsDown: false) {
+                EmptyView()
+            } currentValueLabel: {
+                EmptyView()
+            }
+            .progressViewStyle(.linear)
+            .tint(.white)
+        } else if entry.duration > 0 {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.white.opacity(0.25))
@@ -224,8 +353,9 @@ struct TingBookWidget: Widget {
             TingBookWidgetView(entry: entry)
         }
         .configurationDisplayName("听书")
-        .description("显示正在听的书和播放进度，点按打开听书。")
-        .supportedFamilies([.systemSmall, .systemMedium])
+        .description("显示正在听的书和进度，可直接播放/暂停、下一集，点按打开听书。")
+        .supportedFamilies([.systemSmall, .systemMedium,
+                            .accessoryRectangular, .accessoryCircular, .accessoryInline])
     }
 }
 
@@ -253,9 +383,14 @@ struct TingBookLiveActivity: Widget {
                     progress(context.state)
                 }
                 Spacer(minLength: 0)
-                Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(.white)
+                Button(intent: TogglePlayIntent()) {
+                    Image(systemName: context.state.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .background(Circle().fill(Color.white.opacity(0.18)))
+                }
+                .buttonStyle(.plain)
             }
             .padding(14)
             .activityBackgroundTint(Color(white: 0.08))
