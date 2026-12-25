@@ -12,7 +12,7 @@ import AppIntents
 // 书名/章节名/集数/封面 URL/播放状态/进度/时长/更新时间。
 // App Group 未授权（签名未勾选）时读不到数据，显示空状态，不崩溃。
 
-private let appGroupId = "group.com.tingbook.app"
+private let appGroupId = "group.8b9a62a8a6a3b04f.1"
 
 struct TingBookEntry: TimelineEntry {
     let date: Date
