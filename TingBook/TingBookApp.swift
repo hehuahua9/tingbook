@@ -3514,19 +3514,22 @@ struct PlayerView: View {
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
 
-            // 间距全部显式固定（Apple Music 均匀节奏），不用 VStack 统一 spacing 叠加
+            // 间距全部显式固定（Apple Music 均匀节奏），不用 VStack 统一 spacing 叠加。
+            // 唯一弹性空隙放在标题与进度条之间：进度条及以下板块整体靠页面最下方。
+            GeometryReader { geo in
             VStack(spacing: 0) {
                 Capsule().fill(.white.opacity(0.45)).frame(width: 40, height: 5)
                     .padding(.top, 8)
-                Spacer(minLength: 8)
+                Color.clear.frame(height: 12)
                 if let book = player.book {
                     CoverImage(url: book.cover, maxPixel: 700)
-                        .frame(width: 292, height: 292)
+                        .frame(width: min(292, geo.size.width - 56, max(200, geo.size.height * 0.34)),
+                               height: min(292, geo.size.width - 56, max(200, geo.size.height * 0.34)))
                         .clipShape(RoundedRectangle(cornerRadius: 16))
                         .shadow(color: .black.opacity(0.5), radius: 28, y: 12)
                         .scaleEffect(player.playing ? 1.0 : 0.92)
                         .animation(.spring(response: 0.55, dampingFraction: 0.82), value: player.playing)
-                    Spacer(minLength: 16)
+                    Color.clear.frame(height: 16)
                     HStack(alignment: .center, spacing: 16) {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(player.title)
@@ -3555,6 +3558,8 @@ struct PlayerView: View {
                         }
                     }
                 }
+                // 全部额外高度留在这里，进度条以下板块整体下移贴靠最下方
+                Spacer(minLength: 14)
                 // Apple Music 同款进度条：粗胶囊轨道、无滑块；拖动只更新显示，松手才跳转，点按可跳转
                 VStack(spacing: 6) {
                     GeometryReader { geo in
@@ -3703,6 +3708,7 @@ struct PlayerView: View {
             .opacity(appeared ? 1 : 0)
             .scaleEffect(appeared ? 1 : 0.96)
             .offset(y: dragOffset + (appeared ? 0 : 30))
+            }
         }
         // 下滑关闭（竖直为主才触发，不抢进度条横拖）
         .simultaneousGesture(
