@@ -7,6 +7,8 @@ import UniformTypeIdentifiers
 import PhotosUI
 import ImageIO
 import JavaScriptCore
+import Network
+import WidgetKit
 
 @main struct TingBookApp: App { var body: some Scene { WindowGroup { RootView() } } }
 
@@ -34,6 +36,46 @@ struct Book: Identifiable, Hashable, Codable {
     }
 }
 struct Chapter: Identifiable, Hashable { let id: Int; let title: String; var duration: Double = 0; var url: String = "" }
+
+// MARK: - 桌面小组件同步（App Group 共享数据）
+// 主 App 把播放状态写入 App Group 的共享 UserDefaults，小组件扩展读取显示。
+// App Group 未授权（未签名/签名未勾选/模拟器）时 UserDefaults(suiteName:) 可能仍返回对象
+// 但扩展读不到；这里全程静默降级，绝不影响播放。进度同步节流，避免频繁 reload 时间线。
+enum WidgetSync {
+    static let appGroupId = "group.com.tingbook.app"
+    private static var lastSyncAt: Date = .distantPast
+    private static var lastSignature = ""
+
+    static func sync(bookTitle: String, chapterTitle: String, episode: Int, coverURL: String,
+                     playing: Bool, current: Double, duration: Double, force: Bool = false) {
+        guard !bookTitle.isEmpty else { return }
+        let signature = "\(bookTitle)|\(chapterTitle)|\(episode)|\(playing)"
+        let now = Date()
+        // 状态（书/集/播放暂停）变化立即同步；仅进度变化时最多 30 秒同步一次
+        if !force, signature == lastSignature, now.timeIntervalSince(lastSyncAt) < 30 { return }
+        lastSignature = signature
+        lastSyncAt = now
+        guard let d = UserDefaults(suiteName: appGroupId) else { return }
+        d.set(bookTitle, forKey: "widget.bookTitle")
+        d.set(chapterTitle, forKey: "widget.chapterTitle")
+        d.set(episode, forKey: "widget.episode")
+        d.set(coverURL, forKey: "widget.coverURL")
+        d.set(playing, forKey: "widget.playing")
+        d.set(current.isFinite ? max(0, current) : 0, forKey: "widget.current")
+        d.set(duration.isFinite ? max(0, duration) : 0, forKey: "widget.duration")
+        d.set(now.timeIntervalSince1970, forKey: "widget.updatedAt")
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
+    /// 清除源/停播时只标记暂停，保留最后听的书供小组件显示
+    static func markPaused() {
+        lastSignature = ""
+        guard let d = UserDefaults(suiteName: appGroupId) else { return }
+        d.set(false, forKey: "widget.playing")
+        d.set(Date().timeIntervalSince1970, forKey: "widget.updatedAt")
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+}
 struct HistoryItem: Identifiable, Codable {
     var id: String { book.id }
     let book: Book
@@ -800,6 +842,18 @@ func localFileURL(bookId: String, chapterId: Int) -> URL {
 final class CoverImageLoader {
     static let shared = CoverImageLoader()
     private let cache = NSCache<NSString, UIImage>()
+    private var trackedBytes: [String: Int] = [:]
+    private let lock = NSLock()
+    /// 封面缓存占用（内存缓存估算 + URLCache 磁盘缓存）
+    var cacheBytes: Int {
+        lock.lock(); let mem = trackedBytes.values.reduce(0, +); lock.unlock()
+        return mem + URLCache.shared.currentDiskUsage
+    }
+    func clearCache() {
+        cache.removeAllObjects()
+        lock.lock(); trackedBytes = [:]; lock.unlock()
+        URLCache.shared.removeAllCachedResponses()
+    }
     func cached(_ urlString: String, maxPixel: Int) -> UIImage? {
         cache.object(forKey: "\(urlString)#\(maxPixel)" as NSString)
     }
@@ -808,7 +862,11 @@ final class CoverImageLoader {
         guard let url = URL(string: urlString), !urlString.isEmpty,
               let (data, _) = try? await URLSession.shared.data(from: url),
               let img = Self.downsample(data, maxPixel: maxPixel) else { return nil }
-        cache.setObject(img, forKey: "\(urlString)#\(maxPixel)" as NSString)
+        let key = "\(urlString)#\(maxPixel)"
+        cache.setObject(img, forKey: key as NSString)
+        if let cg = img.cgImage {
+            lock.lock(); trackedBytes[key] = cg.width * cg.height * 4; lock.unlock()
+        }
         return img
     }
     static func downsample(_ data: Data, maxPixel: Int) -> UIImage? {
@@ -968,6 +1026,48 @@ final class Store: ObservableObject {
     @Published var volumeBalance: Bool = UserDefaults.standard.bool(forKey: "volumeBalance") {
         didSet { UserDefaults.standard.set(volumeBalance, forKey: "volumeBalance") }
     }
+    // MARK: 设置（全部持久化 UserDefaults）
+    /// 自动跳过片尾秒数（0=关）
+    @Published var skipOutro: Int = UserDefaults.standard.integer(forKey: "skipOutro") {
+        didSet { UserDefaults.standard.set(skipOutro, forKey: "skipOutro") }
+    }
+    /// 默认播放倍速（启动/新播放时套用；播放页临时改倍速不回写）
+    @Published var defaultRate: Double = {
+        let v = UserDefaults.standard.double(forKey: "defaultRate"); return v > 0 ? v : 1.0
+    }() { didSet { UserDefaults.standard.set(defaultRate, forKey: "defaultRate") } }
+    /// 定时关闭默认时长：0=关闭，-1=本集结束，>0=分钟
+    @Published var defaultSleep: Int = UserDefaults.standard.integer(forKey: "defaultSleep") {
+        didSet { UserDefaults.standard.set(defaultSleep, forKey: "defaultSleep") }
+    }
+    /// 耳机断开自动暂停（默认开）
+    @Published var pauseOnHeadphoneDisconnect: Bool =
+        UserDefaults.standard.object(forKey: "pauseOnHeadphoneDisconnect") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(pauseOnHeadphoneDisconnect, forKey: "pauseOnHeadphoneDisconnect") }
+    }
+    /// 锁屏/灵动岛标题带集数（默认开）
+    @Published var showEpisodeInNowPlaying: Bool =
+        UserDefaults.standard.object(forKey: "showEpisodeInNowPlaying") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showEpisodeInNowPlaying, forKey: "showEpisodeInNowPlaying") }
+    }
+    /// 下载只用 Wi-Fi（默认关）
+    @Published var downloadWiFiOnly: Bool = UserDefaults.standard.bool(forKey: "downloadWiFiOnly") {
+        didSet { UserDefaults.standard.set(downloadWiFiOnly, forKey: "downloadWiFiOnly") }
+    }
+    /// 外观模式：0=跟随系统，1=浅色，2=深色
+    @Published var appearanceMode: Int = UserDefaults.standard.integer(forKey: "appearanceMode") {
+        didSet { UserDefaults.standard.set(appearanceMode, forKey: "appearanceMode") }
+    }
+    var colorScheme: ColorScheme? {
+        appearanceMode == 1 ? .light : (appearanceMode == 2 ? .dark : nil)
+    }
+    /// 字体大小：0=小，1=标准，2=大（书单/选集列表读同一 key 实时生效）
+    @Published var fontSizeLevel: Int = {
+        UserDefaults.standard.object(forKey: "fontSizeLevel") as? Int ?? 1
+    }() { didSet { UserDefaults.standard.set(fontSizeLevel, forKey: "fontSizeLevel") } }
+    /// 启动自动续播（默认关）
+    @Published var autoResumeOnLaunch: Bool = UserDefaults.standard.bool(forKey: "autoResumeOnLaunch") {
+        didSet { UserDefaults.standard.set(autoResumeOnLaunch, forKey: "autoResumeOnLaunch") }
+    }
     @Published var todaySeconds: Double = 0
     @Published var totalSeconds: Double = UserDefaults.standard.double(forKey: "totalSeconds")
 
@@ -1064,6 +1164,172 @@ final class Store: ObservableObject {
             var b = shelf[i]; b.count = count; shelf[i] = b
         }
     }
+    // MARK: 数据备份 / 恢复
+    /// 备份文件结构：带版本号，全部字段可选，旧备份缺字段也能导入（缺的保留当前值）。
+    /// 不含下载音频和头像图片本体。
+    struct BackupSettings: Codable {
+        var skipIntro: Int?
+        var skipOutro: Int?
+        var volumeBalance: Bool?
+        var defaultRate: Double?
+        var defaultSleep: Int?
+        var pauseOnHeadphoneDisconnect: Bool?
+        var showEpisodeInNowPlaying: Bool?
+        var downloadWiFiOnly: Bool?
+        var appearanceMode: Int?
+        var fontSizeLevel: Int?
+        var autoResumeOnLaunch: Bool?
+    }
+    struct BackupResume: Codable {
+        var book: Book?
+        var chapterId: Int?
+        var chapterTitle: String?
+        var position: Double?
+    }
+    struct BackupStats: Codable {
+        var statsDay: String?
+        var todaySeconds: Double?
+        var totalSeconds: Double?
+    }
+    struct TingBookBackup: Codable {
+        var app: String?
+        var version: Int?
+        var exportedAt: Date?
+        var shelf: [Book]?
+        var history: [HistoryItem]?
+        var sources: [SourceItem]?
+        var currentSourceId: String?
+        var searchHistory: [String]?
+        var listened: [String]?
+        var knownCount: [String: Int]?
+        var settings: BackupSettings?
+        var resume: BackupResume?
+        var stats: BackupStats?
+    }
+
+    /// 生成备份 JSON 数据（书架/历史/书源/设置/续播/统计，不含下载音频与头像）
+    func makeBackupData() -> Data? {
+        let defaults = UserDefaults.standard
+        let resumeBook = defaults.data(forKey: "lastBook")
+            .flatMap { try? JSONDecoder().decode(Book.self, from: $0) }
+        let backup = TingBookBackup(
+            app: "TingBook",
+            version: 1,
+            exportedAt: Date(),
+            shelf: shelf,
+            history: history,
+            sources: sources,
+            currentSourceId: currentSourceId,
+            searchHistory: searchHistory,
+            listened: Array(listened),
+            knownCount: knownCount,
+            settings: BackupSettings(
+                skipIntro: skipIntro, skipOutro: skipOutro, volumeBalance: volumeBalance,
+                defaultRate: defaultRate, defaultSleep: defaultSleep,
+                pauseOnHeadphoneDisconnect: pauseOnHeadphoneDisconnect,
+                showEpisodeInNowPlaying: showEpisodeInNowPlaying,
+                downloadWiFiOnly: downloadWiFiOnly, appearanceMode: appearanceMode,
+                fontSizeLevel: fontSizeLevel, autoResumeOnLaunch: autoResumeOnLaunch),
+            resume: BackupResume(
+                book: resumeBook,
+                chapterId: defaults.object(forKey: "lastChapterId") as? Int,
+                chapterTitle: defaults.string(forKey: "lastChapterTitle"),
+                position: defaults.object(forKey: "lastPosition") as? Double),
+            stats: BackupStats(
+                statsDay: defaults.string(forKey: "statsDay"),
+                todaySeconds: todaySeconds, totalSeconds: totalSeconds))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try? encoder.encode(backup)
+    }
+
+    /// 解析并校验备份；格式不对/版本过新返回中文原因，成功返回备份对象
+    static func parseBackup(_ data: Data) -> (backup: TingBookBackup?, error: String?) {
+        guard let backup = try? JSONDecoder().decode(TingBookBackup.self, from: data) else {
+            return (nil, "导入失败：这不是听书备份文件（JSON 格式不对）")
+        }
+        guard backup.app == "TingBook" || backup.version != nil else {
+            return (nil, "导入失败：这不是听书备份文件")
+        }
+        if let v = backup.version, v > 1 {
+            return (nil, "导入失败：备份版本较新（v\(v)），请先更新听书再导入")
+        }
+        return (backup, nil)
+    }
+
+    /// 覆盖恢复备份（缺字段保留当前值）；恢复后当前源镜像同步，界面随 @Published 刷新。
+    /// 调用方需先停播，恢复后再按续播记录 restoreFromStore。
+    func applyBackup(_ backup: TingBookBackup) {
+        if let v = backup.shelf {
+            var seen = Set<String>()
+            shelf = v.filter { seen.insert($0.id).inserted }
+        }
+        if let v = backup.history {
+            var seen = Set<String>()
+            history = v.filter { seen.insert($0.book.id).inserted }
+        }
+        if let v = backup.sources {
+            var seen = Set<String>()
+            sources = v.map { item in
+                var item = item
+                if item.id.isEmpty || seen.contains(item.id) { item.id = UUID().uuidString }
+                seen.insert(item.id)
+                return item
+            }
+            if let cid = backup.currentSourceId {
+                currentSourceId = sources.contains(where: { $0.id == cid }) ? cid : ""
+            } else {
+                currentSourceId = sources.first(where: { $0.isValid })?.id ?? ""
+            }
+            syncCurrentMirror()
+        }
+        if let v = backup.searchHistory {
+            var seen = Set<String>()
+            searchHistory = v.filter { !$0.isEmpty && seen.insert($0).inserted }
+        }
+        if let v = backup.listened { listened = Set(v) }
+        if let v = backup.knownCount { knownCount = v }
+        if let s = backup.settings {
+            if let v = s.skipIntro { skipIntro = min(max(v, 0), 120) }
+            if let v = s.skipOutro { skipOutro = min(max(v, 0), 120) }
+            if let v = s.volumeBalance { volumeBalance = v }
+            if let v = s.defaultRate { defaultRate = [0.75, 1.0, 1.25, 1.5, 2.0].contains(v) ? v : 1.0 }
+            if let v = s.defaultSleep { defaultSleep = [0, 15, 30, 60, -1].contains(v) ? v : 0 }
+            if let v = s.pauseOnHeadphoneDisconnect { pauseOnHeadphoneDisconnect = v }
+            if let v = s.showEpisodeInNowPlaying { showEpisodeInNowPlaying = v }
+            if let v = s.downloadWiFiOnly { downloadWiFiOnly = v }
+            if let v = s.appearanceMode { appearanceMode = min(max(v, 0), 2) }
+            if let v = s.fontSizeLevel { fontSizeLevel = min(max(v, 0), 2) }
+            if let v = s.autoResumeOnLaunch { autoResumeOnLaunch = v }
+        }
+        if let r = backup.resume {
+            let defaults = UserDefaults.standard
+            if let book = r.book, let d = try? JSONEncoder().encode(book) {
+                defaults.set(d, forKey: "lastBook")
+                defaults.set(r.chapterId ?? 0, forKey: "lastChapterId")
+                defaults.set(r.chapterTitle ?? "", forKey: "lastChapterTitle")
+                defaults.set(max(r.position ?? 0, 0), forKey: "lastPosition")
+            } else {
+                defaults.removeObject(forKey: "lastBook")
+                defaults.removeObject(forKey: "lastChapterId")
+                defaults.removeObject(forKey: "lastChapterTitle")
+                defaults.removeObject(forKey: "lastPosition")
+            }
+        }
+        if let st = backup.stats {
+            if let v = st.totalSeconds { totalSeconds = max(v, 0) }
+            // 今日时长只在备份日期就是今天时恢复，跨天归零，避免显示旧数据
+            if st.statsDay == Self.dayString(), let v = st.todaySeconds {
+                todaySeconds = max(v, 0)
+            } else {
+                todaySeconds = 0
+            }
+            UserDefaults.standard.set(Self.dayString(), forKey: "statsDay")
+            UserDefaults.standard.set(todaySeconds, forKey: "todaySeconds")
+            UserDefaults.standard.set(totalSeconds, forKey: "totalSeconds")
+        }
+    }
+
     func addListeningTime(_ seconds: Double) {
         if UserDefaults.standard.string(forKey: "statsDay") != Self.dayString() {
             UserDefaults.standard.set(Self.dayString(), forKey: "statsDay")
@@ -1107,10 +1373,21 @@ final class Player: ObservableObject {
     // 打断前正在播才记标志，打断结束且系统允许恢复时自动无缝续播；
     // 手动暂停/睡眠定时/清除源/耳机拔出都会清掉标志，绝不误恢复。
     var wasPlayingBeforeInterruption = false
+    var outroTriggered = false // 本集片尾跳过只触发一次；手动拖进片尾区时置 true 表示抑制
+    var applyDefaultRateOnLoad = false // 新播放时套用设置里的默认倍速（切下一集不重置临时倍速）
+    let pathMonitor = NWPathMonitor()
+    var isOnWiFi = true // 下载只用 Wi-Fi 判断（Wi-Fi/有线为 true，蜂窝为 false）
     var wasPlayingBeforeSecondaryAudio = false
     var audioObservers: [NSObjectProtocol] = []
 
     init() {
+        let savedRate = UserDefaults.standard.double(forKey: "defaultRate")
+        if savedRate > 0 { rate = Float(savedRate) } // 启动默认倍速
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let wifi = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
+            DispatchQueue.main.async { self?.isOnWiFi = wifi }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "tingbook.pathmonitor"))
         let nc = NotificationCenter.default
         audioObservers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
             self?.handleInterruption(n)
@@ -1122,7 +1399,10 @@ final class Player: ObservableObject {
             self?.handleRouteChange(n)
         })
     }
-    deinit { audioObservers.forEach { NotificationCenter.default.removeObserver($0) } }
+    deinit {
+        audioObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        pathMonitor.cancel()
+    }
 
     /// 只播放、不录音：.playback 类别不请求麦克风权限、不占用麦克风，
     /// 微信/QQ 录语音时系统正常打断我们，结束后我们再自动恢复。
@@ -1207,8 +1487,8 @@ final class Player: ObservableObject {
     func handleRouteChange(_ n: Notification) {
         guard let raw = n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
-        // 耳机拔出/蓝牙断开：按惯例暂停且不自动恢复，避免突然外放
-        if reason == .oldDeviceUnavailable {
+        // 耳机拔出/蓝牙断开：按惯例暂停且不自动恢复，避免突然外放（设置里可关，关掉则继续外放）
+        if reason == .oldDeviceUnavailable, store?.pauseOnHeadphoneDisconnect ?? true {
             clearAutoResumeFlags()
             if playing {
                 av?.pause()
@@ -1239,6 +1519,7 @@ final class Player: ObservableObject {
         currentChapterId = 0
         current = 0; progress = 0; duration = 0
         downloading = false; downloadMsg = ""
+        WidgetSync.markPaused()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
         deactivateAudioSession()
@@ -1254,6 +1535,8 @@ final class Player: ObservableObject {
         currentChapterId = UserDefaults.standard.integer(forKey: "lastChapterId")
         resumePosition = UserDefaults.standard.double(forKey: "lastPosition")
         current = resumePosition
+        WidgetSync.sync(bookTitle: b.title, chapterTitle: title, episode: currentChapterId,
+                        coverURL: b.cover, playing: false, current: current, duration: 0, force: true)
     }
     func saveResume() {
         guard let book else { return }
@@ -1265,12 +1548,14 @@ final class Player: ObservableObject {
 
     func play(book: Book, chapters: [Chapter], index: Int) {
         guard store?.sourceActive == true else { return } // 未导入源不能播放
+        applyDefaultRateOnLoad = true // 新播放套用默认倍速
         self.book = book; self.chapters = chapters; self.index = index
         Task { await load() }
     }
     func resumePlay() {
         guard store?.sourceActive == true else { return }
         if av != nil { toggle(); return }
+        applyDefaultRateOnLoad = true // 续播（含启动自动续播）套用默认倍速
         guard let book else { return }
         let chapterId = currentChapterId
         Task {
@@ -1314,7 +1599,12 @@ final class Player: ObservableObject {
         await MainActor.run {
             guard store?.sourceActive == true else { return } // 请求期间源被清除则不播
             clearAutoResumeFlags()
+            if applyDefaultRateOnLoad {
+                applyDefaultRateOnLoad = false
+                if let store { rate = Float(store.defaultRate) }
+            }
             activateAudioSession()
+            outroTriggered = false // 新的一集播放器已启动，重新允许片尾跳过触发一次
             av = AVPlayer(url: playURL)
             av?.volume = 1.0
             if startAt > 0 {
@@ -1349,12 +1639,31 @@ final class Player: ObservableObject {
                 let p = self.current / d
                 if abs(p - self.progress) > 0.0005 { self.progress = p }
             }
+            // 自动跳过片尾：距结尾 <= 设置秒数时自动下一集（只触发一次；
+            // 手动拖进片尾区已在 seek/skip 里抑制，不与拖动/定时冲突）
+            if self.playing, !self.outroTriggered, let store = self.store, store.skipOutro > 0 {
+                let chDur = self.chapters.indices.contains(self.index) ? self.chapters[self.index].duration : 0
+                let effDur = (d.isFinite && d > 0) ? d : chDur
+                if effDur > Double(store.skipOutro) + 5,
+                   self.current > 5,
+                   effDur - self.current <= Double(store.skipOutro) {
+                    self.outroTriggered = true
+                    self.handleEnded()
+                    return
+                }
+            }
             if self.playing {
                 self.tickCount += 1
                 // 听书统计攒 5 秒再写一次，不每跳都触发 Store 全量刷新
                 if self.tickCount % 10 == 0 {
                     self.store?.addListeningTime(5)
                     self.saveResume()
+                    if let b = self.book {
+                        WidgetSync.sync(bookTitle: b.title, chapterTitle: self.title,
+                                        episode: self.currentChapterId, coverURL: b.cover,
+                                        playing: self.playing, current: self.current,
+                                        duration: self.duration)
+                    }
                     // 不再定时刷新 Now Playing：系统会按 rate + elapsed 自行推算锁屏进度，
                     // 每 5 秒整表重写会让锁屏封面闪烁。只在播放/暂停/seek/切集/倍速时更新。
                 }
@@ -1371,7 +1680,17 @@ final class Player: ObservableObject {
             updateNowPlaying()
             return
         }
-        next()
+        if index + 1 < chapters.count {
+            next()
+        } else {
+            // 没有下一集：停播（自然播完/片尾跳过到最后一集都走这里）
+            clearAutoResumeFlags()
+            av?.pause()
+            playing = false
+            saveResume()
+            updateNowPlaying()
+            deactivateAudioSession()
+        }
     }
     func toggle() {
         guard store?.sourceActive == true else { return }
@@ -1402,7 +1721,13 @@ final class Player: ObservableObject {
         let target = max(0, av.currentTime().seconds + seconds)
         av.seek(to: CMTime(seconds: target, preferredTimescale: 600))
         current = target
+        updateOutroSuppression(target: target)
         updateNowPlaying(elapsedOverride: target)
+    }
+    /// 手动拖动/快进落点在片尾区内则抑制片尾跳过（尊重手动定位），拖回片尾区外则重新允许
+    func updateOutroSuppression(target: Double) {
+        guard let store, store.skipOutro > 0, duration > 0 else { return }
+        outroTriggered = duration - target <= Double(store.skipOutro)
     }
     func seek(toFraction f: Double) {
         guard duration > 0 else { return }
@@ -1410,6 +1735,7 @@ final class Player: ObservableObject {
         av?.seek(to: CMTime(seconds: target, preferredTimescale: 600))
         current = target
         progress = f
+        updateOutroSuppression(target: target)
         saveResume()
         updateNowPlaying(elapsedOverride: target)
     }
@@ -1443,6 +1769,10 @@ final class Player: ObservableObject {
         let chapter = chapters.indices.contains(index) ? chapters[index] : nil
         let dest = localFileURL(bookId: bookId, chapterId: chapterId)
         if FileManager.default.fileExists(atPath: dest.path) { downloadMsg = "本集已下载"; return }
+        if store?.downloadWiFiOnly == true && !isOnWiFi {
+            downloadMsg = "已开启仅 Wi-Fi 下载，请连接 Wi-Fi 后再下载"
+            return
+        }
         downloading = true
         downloadMsg = "下载中…"
         Task {
@@ -1483,7 +1813,13 @@ final class Player: ObservableObject {
             // 新书封面还没下载好：保留上一张封面，不写入空/占位，避免闪烁
             artwork = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork
         }
-        var info: [String: Any] = [MPMediaItemPropertyTitle: title,
+        // 锁屏/灵动岛标题：设置开启时带「第X集」（标题已含集数则不重复加）
+        var displayTitle = title
+        if store?.showEpisodeInNowPlaying ?? true, currentChapterId > 0,
+           !title.contains("第 \(currentChapterId) 集"), !title.contains("第\(currentChapterId)集") {
+            displayTitle = title.isEmpty ? "第 \(currentChapterId) 集" : "第 \(currentChapterId) 集 · \(title)"
+        }
+        var info: [String: Any] = [MPMediaItemPropertyTitle: displayTitle,
                                    MPMediaItemPropertyArtist: book.title,
                                    MPNowPlayingInfoPropertyPlaybackRate: playing ? Double(rate) : 0.0]
         if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
@@ -1496,6 +1832,10 @@ final class Player: ObservableObject {
         // 只赋值一次，带齐 artwork；系统按 rate + elapsed 自行推算进度，无需定时刷新
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = playing ? .playing : .paused
+        WidgetSync.sync(bookTitle: book.title, chapterTitle: title, episode: currentChapterId,
+                        coverURL: book.cover, playing: playing,
+                        current: elapsed.isFinite ? max(0, elapsed) : current,
+                        duration: dur, force: true)
         // 封面未缓存时异步下载一次（走降采样缓存），下好后缓存 artwork 并整体更新一次
         if cachedArtworkBookId != book.id, artworkBookId != book.id, !book.cover.isEmpty {
             artworkBookId = book.id
@@ -1650,7 +1990,7 @@ final class SourceDocumentPicker: NSObject, UIDocumentPickerDelegate {
     }
 
     /// 当前顶层 view controller（穿过 presented / 导航栈 / Tab）
-    private static func topViewController() -> UIViewController? {
+    static func topViewController() -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let window = scenes.flatMap { $0.windows }.first { $0.isKeyWindow }
             ?? scenes.flatMap { $0.windows }.first
@@ -1835,6 +2175,9 @@ enum TBStyle {
 
 struct BookRow: View {
     let b: Book
+    @AppStorage("fontSizeLevel") var fontSizeLevel = 1 // 设置-字体大小：0小/1标准/2大
+    var titleSize: CGFloat { fontSizeLevel == 0 ? 14 : (fontSizeLevel == 2 ? 17 : 15) }
+    var subSize: CGFloat { fontSizeLevel == 0 ? 11 : (fontSizeLevel == 2 ? 13 : 12) }
     var body: some View {
         HStack(alignment: .center, spacing: 14) {
             CoverImage(url: b.cover, maxPixel: 160)
@@ -1844,19 +2187,19 @@ struct BookRow: View {
             VStack(alignment: .leading, spacing: 5) {
                 // 固定两行高度，书名长短不同卡片也对齐
                 Text(b.title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.system(size: titleSize, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(2).truncationMode(.tail)
-                    .frame(minHeight: 40, alignment: .topLeading)
+                    .frame(minHeight: fontSizeLevel == 2 ? 46 : 40, alignment: .topLeading)
                 HStack(spacing: 8) {
                     if !b.author.isEmpty {
-                        Text(b.author).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text(b.author).font(.system(size: subSize)).foregroundStyle(.secondary).lineLimit(1)
                     } else if !b.intro.isEmpty {
-                        Text(b.intro).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text(b.intro).font(.system(size: subSize)).foregroundStyle(.secondary).lineLimit(1)
                     }
                     if b.count > 0 {
                         Text("共 \(b.count) 集")
-                            .font(.caption2.weight(.medium))
+                            .font(.system(size: subSize - 1, weight: .medium))
                             .foregroundStyle(TBStyle.accent)
                             .padding(.horizontal, 7).padding(.vertical, 2)
                             .background(TBStyle.accent.opacity(0.12), in: Capsule())
@@ -1949,13 +2292,13 @@ struct VolumeView: UIViewRepresentable {
 struct RoutePickerView: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let v = AVRoutePickerView()
-        v.tintColor = .white
+        v.tintColor = UIColor.white.withAlphaComponent(0.85)
         v.activeTintColor = .white
         v.prioritizesVideoDevices = false
         return v
     }
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
-        uiView.tintColor = .white
+        uiView.tintColor = UIColor.white.withAlphaComponent(0.85)
         uiView.activeTintColor = .white
     }
 }
@@ -2208,6 +2551,11 @@ struct RecommendView: View {
                     await MainActor.run { suggestions = computeSuggestions(kw) }
                 }
             }
+            .onChange(of: store.searchHistory) { _, _ in
+                // 设置里清除/备份恢复搜索历史后，联想下拉立即同步
+                let kw = keyword.trimmingCharacters(in: .whitespaces)
+                suggestions = kw.isEmpty ? [] : computeSuggestions(kw)
+            }
         }
     }
     func computeSuggestions(_ kw: String) -> [String] {
@@ -2260,11 +2608,13 @@ struct ChapterPickerView: View {
     let chapters: [Chapter]
     @ObservedObject var player: Player
     @ObservedObject var store: Store
+    var scrollProxy: ScrollViewProxy? = nil
     var onPlay: (Int) -> Void
     var isLoading: Bool = true
     @State var rangeStart = 0
     @State var reversed = false
     @State var jump = ""
+    @State var highlightChapterId: Int? = nil
     @FocusState var jumpFocused: Bool
     var ranges: [(Int, Int)] {
         stride(from: 0, to: max(chapters.count, 1), by: 100).map { ($0, min($0 + 100, chapters.count)) }
@@ -2275,10 +2625,26 @@ struct ChapterPickerView: View {
     }
     func doJump() {
         jumpFocused = false; dismissKeyboard()
-        if let n = Int(jump.trimmingCharacters(in: .whitespaces)), n >= 1, n <= chapters.count {
-            rangeStart = (n - 1) / 100 * 100
-        }
+        let text = jump.trimmingCharacters(in: .whitespaces)
         jump = ""
+        guard !chapters.isEmpty, let raw = Int(text) else { return }
+        // 超出范围钳制到 1...总集数；只定位不播放，点行才播放
+        let n = min(max(raw, 1), chapters.count)
+        let target = chapters[n - 1]
+        rangeStart = (n - 1) / 100 * 100
+        withAnimation(.easeInOut(duration: 0.25)) { highlightChapterId = target.id }
+        // 先切区间让目标行进入渲染范围，延迟一帧再滚动到目标行居中（倒序同样按行 id 定位）
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            withAnimation(.easeInOut(duration: 0.35)) {
+                scrollProxy?.scrollTo("chapter-\(target.id)", anchor: .center)
+            }
+        }
+        // 高亮短暂提示后自动消退
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            if highlightChapterId == target.id {
+                withAnimation(.easeInOut(duration: 0.4)) { highlightChapterId = nil }
+            }
+        }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -2314,6 +2680,7 @@ struct ChapterPickerView: View {
                 LazyVStack(spacing: 0) {
                     ForEach(shown) { ch in
                         let isCurrent = player.book?.id == book.id && player.currentChapterId == ch.id
+                        let isHighlighted = highlightChapterId == ch.id
                         let isListened = store.listened.contains("\(book.id)-\(ch.id)")
                         Button {
                             jumpFocused = false; dismissKeyboard()
@@ -2324,11 +2691,12 @@ struct ChapterPickerView: View {
                                     .fill(isCurrent ? TBStyle.accent : Color.clear)
                                     .frame(width: 3, height: 22)
                                 Text("\(ch.id)")
-                                    .font(.subheadline.monospacedDigit())
+                                    .font(.system(size: store.fontSizeLevel == 0 ? 14 : (store.fontSizeLevel == 2 ? 17 : 15)).monospacedDigit())
                                     .frame(minWidth: 44, alignment: .trailing)
                                     .foregroundStyle(isCurrent ? TBStyle.accent : .secondary)
                                 Text(ch.title.isEmpty ? "第 \(ch.id) 集" : ch.title)
-                                    .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                                    .font(.system(size: store.fontSizeLevel == 0 ? 14 : (store.fontSizeLevel == 2 ? 17 : 15),
+                                                  weight: isCurrent ? .semibold : .regular))
                                     .lineLimit(1).truncationMode(.tail)
                                     .foregroundStyle(isCurrent ? TBStyle.accent
                                                      : (isListened ? Color.secondary : Color.primary))
@@ -2348,10 +2716,14 @@ struct ChapterPickerView: View {
                                 }
                             }
                             .padding(.vertical, 11).padding(.horizontal, 10)
-                            .background(isCurrent ? TBStyle.accent.opacity(0.10) : Color.clear)
+                            .background(isHighlighted ? TBStyle.accent.opacity(0.18)
+                                        : (isCurrent ? TBStyle.accent.opacity(0.10) : Color.clear))
                             .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .overlay(RoundedRectangle(cornerRadius: 10)
+                                .stroke(isHighlighted ? TBStyle.accent.opacity(0.55) : Color.clear, lineWidth: 1.5))
                             .contentShape(Rectangle())
                         }.buttonStyle(.plain)
+                        .id("chapter-\(ch.id)")
                         Divider().padding(.leading, 76)
                     }
                 }
@@ -2429,6 +2801,7 @@ struct ChapterView: View {
                 if active { Task { await load() } } // 导入后自动加载选集
             }
         } else {
+        ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .center, spacing: 16) {
@@ -2469,15 +2842,17 @@ struct ChapterView: View {
                             .lineLimit(1).frame(maxWidth: .infinity)
                     }.buttonStyle(.borderedProminent)
                 }
-                ChapterPickerView(book: book, chapters: chapters, player: player, store: store, onPlay: { play($0) }, isLoading: loadingChapters)
+                ChapterPickerView(book: book, chapters: chapters, player: player, store: store, scrollProxy: proxy, onPlay: { play($0) }, isLoading: loadingChapters)
             }.padding()
             .opacity(appeared ? 1 : 0)
             .offset(y: appeared ? 0 : 16)
+        }
         }
         .scrollDismissesKeyboard(.interactively)
         .onAppear { withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { appeared = true } }
         .navigationTitle("选集")
         .navigationBarTitleDisplayMode(.inline)
+        .preferredColorScheme(store.colorScheme) // 设置-外观模式全局生效
         .fullScreenCover(isPresented: $showPlayer) { PlayerView(player: player, store: store) }
         .task { await load() }
         }
@@ -2573,6 +2948,210 @@ struct ShelfView: View {
     }
 }
 
+
+// MARK: - Settings
+
+/// 设置页：播放 / 下载与缓存 / 外观 三组，全部持久化并接真实逻辑
+struct SettingsView: View {
+    @ObservedObject var player: Player
+    @ObservedObject var store: Store
+    @State var downloadBytes = 0
+    @State var coverBytes = 0
+    @State var showClearConfirm = false
+    @State var clearMsg = ""
+    @State var showClearSearchConfirm = false
+    @State var pendingBackup: Store.TingBookBackup?
+    @State var showImportConfirm = false
+    @State var backupMsg = ""
+    @State var showBackupMsg = false
+    func fmtBytes(_ n: Int) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+    }
+    func refreshSizes() {
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(atPath: documentsDir().path)) ?? []
+        downloadBytes = files.filter { $0.hasSuffix(".m4a") }.reduce(0) { sum, name in
+            let attrs = try? fm.attributesOfItem(atPath: documentsDir().appendingPathComponent(name).path)
+            return sum + ((attrs?[.size] as? NSNumber)?.intValue ?? 0)
+        }
+        coverBytes = CoverImageLoader.shared.cacheBytes
+    }
+    func clearCache() {
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(atPath: documentsDir().path)) ?? []
+        for name in files where name.hasSuffix(".m4a") {
+            try? fm.removeItem(at: documentsDir().appendingPathComponent(name))
+        }
+        CoverImageLoader.shared.clearCache()
+        refreshSizes()
+        clearMsg = "已清理下载与封面缓存（书架、历史、书源保留）"
+    }
+    func showBackup(_ m: String) { backupMsg = m; showBackupMsg = true }
+    /// 导出备份：生成带日期的 JSON 文件，弹系统分享（可保存到「文件」/发送）
+    func exportBackup() {
+        guard let data = store.makeBackupData() else {
+            showBackup("导出失败：生成备份数据出错，请重试"); return
+        }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMdd"
+        let name = "听书备份-\(f.string(from: Date())).json"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        do {
+            try data.write(to: url, options: .atomic)
+        } catch {
+            showBackup("导出失败：写文件出错（\(error.localizedDescription)）"); return
+        }
+        guard let top = SourceDocumentPicker.topViewController() else {
+            showBackup("导出失败：打不开分享面板，请重试"); return
+        }
+        let activity = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        // iPad 需要锚点，否则分享面板会崩溃
+        activity.popoverPresentationController?.sourceView = top.view
+        activity.popoverPresentationController?.sourceRect = CGRect(
+            x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
+        top.present(activity, animated: true)
+    }
+    /// 导入备份：复用 UIKit 文档选择器选文件，校验通过后弹确认覆盖
+    func pickBackup() {
+        let presented = SourceDocumentPicker.shared.present { url in
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            var data = try? Data(contentsOf: url)
+            if data == nil {
+                var coordError: NSError?
+                NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordError) { u in
+                    data = try? Data(contentsOf: u)
+                }
+            }
+            guard let data, !data.isEmpty else {
+                showBackup("导入失败：读不到「\(url.lastPathComponent)」，请确认文件已下载到本机（不是仅 iCloud 占位）")
+                return
+            }
+            let parsed = Store.parseBackup(data)
+            if let error = parsed.error {
+                showBackup(error)
+            } else if let backup = parsed.backup {
+                pendingBackup = backup
+                showImportConfirm = true
+            }
+        }
+        if !presented { showBackup("导入失败：打不开文件选择器，请重试") }
+    }
+    /// 确认覆盖恢复：先停播（避免旧续播被写回），恢复数据，再按新续播记录恢复迷你条
+    func applyPendingBackup() {
+        guard let backup = pendingBackup else { return }
+        pendingBackup = nil
+        player.stopAndClear()
+        store.applyBackup(backup)
+        // 等 Root 的源切换监听处理完再恢复续播，避免刚恢复就被停播清掉
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            if store.sourceActive { player.restoreFromStore() }
+        }
+        showBackup("恢复成功：书架 \(backup.shelf?.count ?? store.shelf.count) 本、书源 \(backup.sources?.count ?? store.sources.count) 个已生效")
+    }
+    var body: some View {
+        Form {
+            Section("播放") {
+                Stepper("片头跳过 \(store.skipIntro) 秒", value: $store.skipIntro, in: 0...120, step: 5)
+                Stepper("片尾跳过 \(store.skipOutro) 秒", value: $store.skipOutro, in: 0...120, step: 5)
+                Picker("默认播放倍速", selection: $store.defaultRate) {
+                    Text("0.75×").tag(0.75)
+                    Text("1×").tag(1.0)
+                    Text("1.25×").tag(1.25)
+                    Text("1.5×").tag(1.5)
+                    Text("2×").tag(2.0)
+                }
+                Picker("定时关闭默认时长", selection: $store.defaultSleep) {
+                    Text("关闭").tag(0)
+                    Text("15 分钟").tag(15)
+                    Text("30 分钟").tag(30)
+                    Text("60 分钟").tag(60)
+                    Text("本集结束").tag(-1)
+                }
+                Toggle("耳机断开自动暂停", isOn: $store.pauseOnHeadphoneDisconnect)
+                Toggle("锁屏显示集数", isOn: $store.showEpisodeInNowPlaying)
+                    .onChange(of: store.showEpisodeInNowPlaying) { _, _ in
+                        player.updateNowPlaying() // 立即刷新锁屏/灵动岛标题
+                    }
+                Toggle("启动自动续播", isOn: $store.autoResumeOnLaunch)
+                Toggle("音量均衡", isOn: $store.volumeBalance)
+            }
+            Section("下载与缓存") {
+                Toggle("下载只用 Wi-Fi", isOn: $store.downloadWiFiOnly)
+                HStack {
+                    Text("下载占用")
+                    Spacer()
+                    Text(fmtBytes(downloadBytes)).foregroundStyle(.secondary)
+                }
+                HStack {
+                    Text("封面缓存占用")
+                    Spacer()
+                    Text(fmtBytes(coverBytes)).foregroundStyle(.secondary)
+                }
+                Button(role: .destructive) { showClearConfirm = true } label: {
+                    Text("清理缓存")
+                }
+                if !clearMsg.isEmpty {
+                    Text(clearMsg).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Section("外观") {
+                Picker("外观模式", selection: $store.appearanceMode) {
+                    Text("跟随系统").tag(0)
+                    Text("浅色").tag(1)
+                    Text("深色").tag(2)
+                }
+                Picker("字体大小", selection: $store.fontSizeLevel) {
+                    Text("小").tag(0)
+                    Text("标准").tag(1)
+                    Text("大").tag(2)
+                }
+                .pickerStyle(.segmented)
+            }
+            Section("数据") {
+                Button(role: .destructive) { showClearSearchConfirm = true } label: {
+                    HStack {
+                        Text("清除搜索历史")
+                        Spacer()
+                        Text("\(store.searchHistory.count) 条").foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(store.searchHistory.isEmpty)
+                Button { exportBackup() } label: {
+                    Label("导出备份", systemImage: "square.and.arrow.up")
+                }
+                Button { pickBackup() } label: {
+                    Label("导入备份", systemImage: "square.and.arrow.down")
+                }
+                Text("备份包含书架、历史、书源、设置、续播记录和听书统计，不含下载音频和头像。导入会覆盖当前数据。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("设置")
+        .onAppear { refreshSizes() }
+        .alert("清理缓存？", isPresented: $showClearConfirm) {
+            Button("清理", role: .destructive) { clearCache() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将删除全部已下载音频和封面缓存；书架、历史和书源保留。")
+        }
+        .alert("清除搜索历史？", isPresented: $showClearSearchConfirm) {
+            Button("清除", role: .destructive) { store.searchHistory = [] }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清除全部 \(store.searchHistory.count) 条搜索历史，推荐页联想和历史标签同步消失。")
+        }
+        .alert("导入备份并覆盖？", isPresented: $showImportConfirm) {
+            Button("覆盖恢复", role: .destructive) { applyPendingBackup() }
+            Button("取消", role: .cancel) { pendingBackup = nil }
+        } message: {
+            Text("将用备份覆盖当前书架（\(pendingBackup?.shelf?.count ?? 0) 本）、历史、书源（\(pendingBackup?.sources?.count ?? 0) 个）、设置、续播记录和统计。当前播放会停止。")
+        }
+        .alert(backupMsg, isPresented: $showBackupMsg) { Button("好", role: .cancel) {} }
+    }
+}
+
 // MARK: - Mine
 
 struct MineView: View {
@@ -2655,10 +3234,7 @@ struct MineView: View {
                         } label: { row("chart.bar.fill", "听书统计", fmtDuration(store.totalSeconds)) }
                         Divider().padding(.leading, 60)
                         NavigationLink {
-                            Form {
-                                Stepper("片头跳过 \(store.skipIntro) 秒", value: $store.skipIntro, in: 0...120, step: 5)
-                                Toggle("音量均衡", isOn: $store.volumeBalance)
-                            }.navigationTitle("设置")
+                            SettingsView(player: player, store: store)
                         } label: { row("gearshape.fill", "设置") }
                         Divider().padding(.leading, 60)
                         NavigationLink {
@@ -2803,6 +3379,7 @@ struct RootView: View {
     @StateObject var store = Store()
     @State var showPlayer = false
     @State var selectedTab = 0
+    @State var didLaunchResume = false
     var body: some View {
         ZStack(alignment: .bottom) {
             TabView(selection: $selectedTab) {
@@ -2825,6 +3402,13 @@ struct RootView: View {
         .onAppear {
             player.store = store
             if store.sourceActive { player.restoreFromStore() } // 未导入不自动恢复
+            // 设置-启动自动续播：仅启动时一次，有源且有续播记录才自动播放
+            if !didLaunchResume {
+                didLaunchResume = true
+                if store.autoResumeOnLaunch, store.sourceActive, player.hasContent {
+                    player.resumePlay()
+                }
+            }
         }
         .onChange(of: store.sourceActive) { _, active in
             if active {
@@ -2875,7 +3459,7 @@ struct PlayerView: View {
     var sleepLabel: String {
         if player.sleepMinutes == 0 { return "定时" }
         if player.sleepMinutes == -1 { return "本集结束" }
-        // 显示真实剩余分钟（向上取整），播放中随进度刷新、暂停时由 TimelineView 兜底刷新
+        // 仅用于无障碍朗读的剩余分钟（界面上不显示文字）
         if let fire = player.sleepTimer?.fireDate {
             let remain = max(1, Int(ceil(fire.timeIntervalSinceNow / 60)))
             return "\(remain)分钟"
@@ -2888,31 +3472,23 @@ struct PlayerView: View {
         return FileManager.default.fileExists(atPath: localFileURL(bookId: book.id, chapterId: player.currentChapterId).path)
     }
     var shownTime: Double { dragging ? dragValue * player.duration : player.current }
-    /// 播放页右下角紧凑功能图标（Apple Music 式一排小图标）：
-    /// 图标为主 + 极小状态字（倍速档位/定时剩余/已下载），active 变亮带小圆点，
-    /// downloading 时图标换成转圈。触摸区 44×48。
-    func bottomItem(_ icon: String, _ label: String, active: Bool = false, downloading: Bool = false) -> some View {
-        VStack(spacing: 3) {
-            ZStack {
-                if downloading {
-                    ProgressView().tint(.white).controlSize(.small)
-                        .frame(height: 24)
-                } else {
-                    Image(systemName: icon)
-                        .font(.system(size: 20, weight: .medium))
-                        .frame(height: 24)
-                }
-                if active && !downloading {
-                    Circle().fill(.white).frame(width: 5, height: 5)
-                        .offset(x: 14, y: -13)
-                }
+    /// 播放页右下角纯小图标（Apple Music 式，无文字）：
+    /// 状态靠变亮/填充图标/小圆点表示，downloading 时换成转圈。触摸区 40×40，图标约 19pt。
+    func bottomIcon(_ icon: String, active: Bool = false, downloading: Bool = false) -> some View {
+        ZStack {
+            if downloading {
+                ProgressView().tint(.white).controlSize(.small)
+            } else {
+                Image(systemName: icon)
+                    .font(.system(size: 19, weight: .medium))
             }
-            Text(label)
-                .font(.system(size: 9, weight: active ? .semibold : .medium))
-                .lineLimit(1).minimumScaleFactor(0.75)
+            if active && !downloading {
+                Circle().fill(.white).frame(width: 5, height: 5)
+                    .offset(x: 13, y: -13)
+            }
         }
-        .foregroundStyle(.white.opacity(active ? 1 : 0.68))
-        .frame(width: 44, height: 48)
+        .foregroundStyle(.white.opacity(active ? 1 : 0.65))
+        .frame(width: 40, height: 40)
         .contentShape(Rectangle())
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: active)
     }
@@ -2929,7 +3505,8 @@ struct PlayerView: View {
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
 
-            VStack(spacing: 14) {
+            // 间距全部显式固定（Apple Music 均匀节奏），不用 VStack 统一 spacing 叠加
+            VStack(spacing: 0) {
                 Capsule().fill(.white.opacity(0.45)).frame(width: 40, height: 5)
                     .padding(.top, 8)
                 Spacer(minLength: 8)
@@ -2940,7 +3517,7 @@ struct PlayerView: View {
                         .shadow(color: .black.opacity(0.5), radius: 28, y: 12)
                         .scaleEffect(player.playing ? 1.0 : 0.92)
                         .animation(.spring(response: 0.55, dampingFraction: 0.82), value: player.playing)
-                    Spacer(minLength: 8)
+                    Spacer(minLength: 16)
                     HStack(alignment: .center, spacing: 16) {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(player.title)
@@ -3003,57 +3580,61 @@ struct PlayerView: View {
                     }
                     .font(.system(size: 13).monospacedDigit()).foregroundStyle(.white.opacity(0.55))
                 }
-                .padding(.top, 10)
+                .padding(.top, 14)
+                // 按钮行：与进度条/音量条的视觉空隙均匀（计入按钮框与音量轨的居中留白后两段同为约43pt）
                 HStack {
                     Button { player.prev() } label: {
                         Image(systemName: "backward.fill").font(.system(size: 30)).foregroundStyle(.white)
-                            .frame(width: 58, height: 64)
+                            .frame(width: 58, height: 56)
                     }
                     Spacer()
                     Button { player.skip(-15) } label: {
                         Image(systemName: "gobackward.15").font(.title2).foregroundStyle(.white.opacity(0.9))
-                            .frame(width: 52, height: 64)
+                            .frame(width: 52, height: 56)
                     }
                     Spacer()
                     Button { player.toggle() } label: {
                         Image(systemName: player.playing ? "pause.fill" : "play.fill")
                             .font(.system(size: 54)).foregroundStyle(.white)
-                            .frame(width: 84, height: 84)
+                            .frame(width: 84, height: 72)
                     }
                     Spacer()
                     Button { player.skip(15) } label: {
                         Image(systemName: "goforward.15").font(.title2).foregroundStyle(.white.opacity(0.9))
-                            .frame(width: 52, height: 64)
+                            .frame(width: 52, height: 56)
                     }
                     Spacer()
                     Button { player.next() } label: {
                         Image(systemName: "forward.fill").font(.system(size: 30)).foregroundStyle(.white)
-                            .frame(width: 58, height: 64)
+                            .frame(width: 58, height: 56)
                     }
                 }
+                .padding(.top, 34)
                 // Apple Music 同款音量条：小喇叭 + 粗胶囊轨道 + 大喇叭
                 HStack(spacing: 10) {
                     Image(systemName: "speaker.fill").font(.system(size: 12))
                     VolumeView().frame(height: 32)
                     Image(systemName: "speaker.wave.3.fill").font(.system(size: 15))
                 }.foregroundStyle(.white.opacity(0.55))
+                // 音量条下移：与按钮行拉开，贴近下方底部功能键行
+                .padding(.top, 30)
                 // 底部一行（Apple Music 式）：左下音频输出选择，右下倍速/定时/选集/下载紧凑图标
                 HStack(alignment: .center, spacing: 8) {
                     // 左下：路由选择器 + 当前输出设备名，点按弹出系统输出选择
-                    HStack(spacing: 6) {
+                    HStack(spacing: 4) {
                         RoutePickerView()
-                            .frame(width: 30, height: 30)
+                            .frame(width: 24, height: 24)
                         Text(outputName)
-                            .font(.system(size: 15, weight: .medium))
+                            .font(.system(size: 13, weight: .medium))
                             .lineLimit(1).truncationMode(.tail)
-                            .frame(maxWidth: 104, alignment: .leading)
+                            .frame(maxWidth: 110, alignment: .leading)
                     }
-                    .foregroundStyle(.white.opacity(0.85))
-                    .frame(height: 48)
+                    .foregroundStyle(.white.opacity(0.65))
+                    .frame(height: 40)
                     .accessibilityLabel("音频输出，当前 \(outputName)，点按切换")
                     Spacer(minLength: 8)
-                    // 右下：四个紧凑小图标靠右对齐
-                    HStack(alignment: .center, spacing: 2) {
+                    // 右下：四个纯小图标靠右对齐（无文字，状态靠变亮/圆点/填充）
+                    HStack(alignment: .center, spacing: 0) {
                         Menu {
                             ForEach([Float(0.75), Float(1.0), Float(1.25), Float(1.5), Float(2.0)], id: \.self) { r in
                                 Button { player.setRate(r) } label: {
@@ -3063,32 +3644,31 @@ struct PlayerView: View {
                                 }
                             }
                         } label: {
-                            bottomItem("speedometer", "\(String(format: "%.2g", player.rate))×",
-                                       active: player.rate != 1.0)
+                            bottomIcon("speedometer", active: player.rate != 1.0)
                         }
                         .accessibilityLabel("倍速，当前 \(String(format: "%.2g", player.rate)) 倍")
-                        // TimelineView 让暂停时定时剩余分钟也能自己刷新，不依赖播放进度
-                        TimelineView(.periodic(from: .now, by: 20)) { _ in
-                            Menu {
-                                Button("关闭") { player.setSleep(0) }
-                                Button("15 分钟") { player.setSleep(15) }
-                                Button("30 分钟") { player.setSleep(30) }
-                                Button("60 分钟") { player.setSleep(60) }
-                                Button("本集结束") { player.setSleep(-1) }
-                            } label: {
-                                bottomItem(player.sleepMinutes != 0 ? "moon.zzz.fill" : "moon.zzz",
-                                           sleepLabel, active: player.sleepMinutes != 0)
-                            }
-                            .accessibilityLabel("睡眠定时，\(sleepLabel)")
+                        Menu {
+                            Button("关闭") { player.setSleep(0) }
+                            Button("15 分钟") { player.setSleep(15) }
+                            Button("30 分钟") { player.setSleep(30) }
+                            Button("60 分钟") { player.setSleep(60) }
+                            Button("本集结束") { player.setSleep(-1) }
+                        } label: {
+                            bottomIcon(player.sleepMinutes != 0 ? "moon.zzz.fill" : "moon.zzz",
+                                       active: player.sleepMinutes != 0)
+                        } primaryAction: {
+                            // 点按直接按设置里的默认时长开启/关闭；长按仍可改选其他时长
+                            player.setSleep(player.sleepMinutes == store.defaultSleep && store.defaultSleep != 0
+                                            ? 0 : store.defaultSleep)
                         }
+                        .accessibilityLabel("睡眠定时，\(sleepLabel)")
                         Button { withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { showChapters = true } } label: {
-                            bottomItem("list.bullet", "选集")
+                            bottomIcon("list.bullet")
                         }
                         .buttonStyle(PressScaleButtonStyle())
                         .accessibilityLabel("选集")
                         Button { player.downloadCurrent() } label: {
-                            bottomItem(currentDownloaded ? "checkmark.circle.fill" : "arrow.down.circle",
-                                       player.downloading ? "下载中" : (currentDownloaded ? "已下载" : "下载"),
+                            bottomIcon(currentDownloaded ? "checkmark.circle.fill" : "arrow.down.circle",
                                        active: currentDownloaded || player.downloading,
                                        downloading: player.downloading)
                         }
@@ -3096,15 +3676,21 @@ struct PlayerView: View {
                         .accessibilityLabel(player.downloading ? "下载中" : (currentDownloaded ? "本集已下载" : "下载本集"))
                     }
                 }
-                .padding(.top, 14)
-                // 固定高度占位：下载提示出现/消失时底部行不上下跳
-                Text(player.downloadMsg.isEmpty ? " " : player.downloadMsg)
-                    .font(.caption).foregroundStyle(.white.opacity(0.6))
-                    .frame(height: 16)
-                    .animation(.easeInOut(duration: 0.25), value: player.downloadMsg)
-                Spacer(minLength: 10)
+                // 音量条紧贴底部功能键，只留 6pt 小间距
+                .padding(.top, 6)
+                // 下载提示浮在底部行上方显示，不占布局高度，底部行贴底不留白
+                .overlay(alignment: .top) {
+                    if !player.downloadMsg.isEmpty {
+                        Text(player.downloadMsg)
+                            .font(.caption).foregroundStyle(.white.opacity(0.6))
+                            .offset(y: -18)
+                            .transition(.opacity)
+                    }
+                }
+                .animation(.easeInOut(duration: 0.25), value: player.downloadMsg)
             }
             .padding(.horizontal, 28)
+            .padding(.bottom, 4)
             .opacity(appeared ? 1 : 0)
             .scaleEffect(appeared ? 1 : 0.96)
             .offset(y: dragOffset + (appeared ? 0 : 30))
@@ -3145,11 +3731,12 @@ struct PlayerView: View {
         }
         .sheet(isPresented: $showChapters) {
             NavigationStack {
+                ScrollViewReader { proxy in
                 ScrollView {
                     if let book = player.book {
                         ChapterPickerView(book: book,
                                           chapters: sheetChapters.isEmpty ? player.chapters : sheetChapters,
-                                          player: player, store: store) { i in
+                                          player: player, store: store, scrollProxy: proxy) { i in
                             if player.chapters.isEmpty { player.chapters = sheetChapters }
                             player.playChapter(at: i)
                             showChapters = false
@@ -3157,6 +3744,7 @@ struct PlayerView: View {
                         .opacity(sheetAppeared ? 1 : 0)
                         .offset(y: sheetAppeared ? 0 : 20)
                     }
+                }
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .onAppear { withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { sheetAppeared = true } }
