@@ -10,7 +10,15 @@ import JavaScriptCore
 import Network
 import WidgetKit
 
-@main struct TingBookApp: App { var body: some Scene { WindowGroup { RootView() } } }
+@main struct TingBookApp: App {
+    init() {
+        // 全局黑白灰强调色：UIKit 控件（开关/弹窗按钮等）不再用系统蓝色，
+        // 灵动岛/锁屏媒体按钮也随 App 强调色走黑白。
+        UIView.appearance().tintColor = .label
+        UISwitch.appearance().onTintColor = .label
+    }
+    var body: some Scene { WindowGroup { RootView().tint(.primary) } }
+}
 
 // MARK: - Models
 
@@ -3397,7 +3405,8 @@ struct RootView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .fullScreenCover(isPresented: $showPlayer) { PlayerView(player: player, store: store) }
+        .fullScreenCover(isPresented: $showPlayer) { PlayerView(player: player, store: store).tint(.primary) }
+        .tint(.primary) // 全局黑白灰，不用系统蓝色
         .animation(.spring(response: 0.5, dampingFraction: 0.85), value: player.hasContent)
         .onAppear {
             player.store = store
