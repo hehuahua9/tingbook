@@ -4,7 +4,6 @@ import AVFoundation
 import AVKit
 import MediaPlayer
 import UniformTypeIdentifiers
-import PhotosUI
 import ImageIO
 import JavaScriptCore
 import Network
@@ -1193,7 +1192,7 @@ final class Store: ObservableObject {
     }
     // MARK: 数据备份 / 恢复
     /// 备份文件结构：带版本号，全部字段可选，旧备份缺字段也能导入（缺的保留当前值）。
-    /// 不含下载音频和头像图片本体。
+    /// 不含下载音频本体。
     struct BackupSettings: Codable {
         var skipIntro: Int?
         var skipOutro: Int?
@@ -1235,7 +1234,7 @@ final class Store: ObservableObject {
         var stats: BackupStats?
     }
 
-    /// 生成备份 JSON 数据（书架/历史/书源/设置/续播/统计，不含下载音频与头像）
+    /// 生成备份 JSON 数据（书架/历史/书源/设置/续播/统计，不含下载音频）
     func makeBackupData() -> Data? {
         let defaults = UserDefaults.standard
         let resumeBook = defaults.data(forKey: "lastBook")
@@ -2393,20 +2392,27 @@ struct VolumeView: UIViewRepresentable {
     func updateUIView(_ uiView: MPVolumeView, context: Context) {}
 }
 
-/// Apple Music 左下角同款音频输出选择（AirPlay 路由）：点按弹出系统输出选择
-/// （iPhone / 耳机 / 蓝牙等）。白色图标，不露默认蓝色；
-/// 无可用路由（如模拟器）时系统可能不显示按钮，属正常，不影响其他布局。
+/// Apple Music 左下角同款音频输出选择：系统 AVRoutePickerView 只负责点按弹出
+/// 输出选择（iPhone / 耳机 / 蓝牙等），自身 AirPlay 三角图标设为透明隐藏，
+/// 界面上显示的是下层手机/耳机 SF Symbol + iPhone/设备名，透明 picker 覆盖整行承接点按。
 struct RoutePickerView: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let v = AVRoutePickerView()
-        v.tintColor = UIColor.white.withAlphaComponent(0.7)
-        v.activeTintColor = .white
+        v.tintColor = .clear
+        v.activeTintColor = .clear
+        v.backgroundColor = .clear
         v.prioritizesVideoDevices = false
+        // 允许被 SwiftUI 拉伸到覆盖整行（图标+设备名），点哪都能打开选择器
+        v.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        v.setContentHuggingPriority(.defaultLow, for: .vertical)
+        v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        v.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         return v
     }
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
-        uiView.tintColor = UIColor.white.withAlphaComponent(0.7)
-        uiView.activeTintColor = .white
+        uiView.tintColor = .clear
+        uiView.activeTintColor = .clear
+        uiView.backgroundColor = .clear
     }
 }
 
@@ -2716,12 +2722,15 @@ struct ChapterPickerView: View {
     @ObservedObject var player: Player
     @ObservedObject var store: Store
     var scrollProxy: ScrollViewProxy? = nil
+    /// 播放页选集打开时自动滚动定位到当前集（书籍详情页不启用，保持原有区间定位行为）
+    var autoScrollToCurrent: Bool = false
     var onPlay: (Int) -> Void
     var isLoading: Bool = true
     @State var rangeStart = 0
     @State var reversed = false
     @State var jump = ""
     @State var highlightChapterId: Int? = nil
+    @State var didAutoLocate = false
     @FocusState var jumpFocused: Bool
     var ranges: [(Int, Int)] {
         stride(from: 0, to: max(chapters.count, 1), by: 100).map { ($0, min($0 + 100, chapters.count)) }
@@ -2848,14 +2857,39 @@ struct ChapterPickerView: View {
         }
     }
     func locateCurrent() {
-            if let last = store.lastChapter(book),
-               let i = chapters.firstIndex(where: { $0.id == last.chapterId }) {
-                rangeStart = i / 100 * 100
+        if autoScrollToCurrent {
+            // 播放页选集：只自动定位一次。章节未加载到当前集时不标记，
+            // 等 chapters.count 变化（加载完成）再定位；定位后不再打扰手动滚动。
+            guard !didAutoLocate,
+                  player.book?.id == book.id,
+                  let i = chapters.firstIndex(where: { $0.id == player.currentChapterId }) else { return }
+            didAutoLocate = true
+            let target = chapters[i]
+            rangeStart = i / 100 * 100
+            withAnimation(.easeInOut(duration: 0.25)) { highlightChapterId = target.id }
+            // 先切到当前集所在区间让目标行进入渲染范围，等 sheet 展开动画后
+            // 按行 id 滚动居中（正序/倒序都按 id 定位，不受顺序影响）
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    scrollProxy?.scrollTo("chapter-\(target.id)", anchor: .center)
+                }
             }
-            if player.book?.id == book.id,
-               let i = chapters.firstIndex(where: { $0.id == player.currentChapterId }) {
-                rangeStart = i / 100 * 100
+            // 临时高亮提示后消退，当前集本身的高亮（左色条/底色/波形图标）常驻
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                if highlightChapterId == target.id {
+                    withAnimation(.easeInOut(duration: 0.4)) { highlightChapterId = nil }
+                }
             }
+            return
+        }
+        if let last = store.lastChapter(book),
+           let i = chapters.firstIndex(where: { $0.id == last.chapterId }) {
+            rangeStart = i / 100 * 100
+        }
+        if player.book?.id == book.id,
+           let i = chapters.firstIndex(where: { $0.id == player.currentChapterId }) {
+            rangeStart = i / 100 * 100
+        }
     }
 }
 
@@ -3237,7 +3271,7 @@ struct SettingsView: View {
                 Button { pickBackup() } label: {
                     Label("导入备份", systemImage: "square.and.arrow.down")
                 }
-                Text("备份包含书架、历史、书源、设置、续播记录和听书统计，不含下载音频和头像。导入会覆盖当前数据。")
+                Text("备份包含书架、历史、书源、设置、续播记录和听书统计，不含下载音频。导入会覆盖当前数据。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -3271,14 +3305,11 @@ struct MineView: View {
     @ObservedObject var player: Player
     @ObservedObject var store: Store
     @State var downloadCount = 0
-    @State var avatarItem: PhotosPickerItem?
-    @State var avatarImage: UIImage?
     func fmtDuration(_ s: Double) -> String {
         let m = Int(s) / 60
         if m < 60 { return "\(m) 分钟" }
         return "\(m / 60) 小时 \(m % 60) 分钟"
     }
-    var avatarURL: URL { documentsDir().appendingPathComponent("avatar.jpg") }
     func row(_ icon: String, _ title: String, _ trailing: String = "", color: Color = .primary) -> some View {
         HStack(spacing: 14) {
             Image(systemName: icon).font(.system(size: 20)).foregroundStyle(color).frame(width: 28)
@@ -3295,31 +3326,6 @@ struct MineView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: TBStyle.pageSpacing) {
                     PageTitle(title: "我的")
-                    // 顶部资料卡
-                    HStack(spacing: 16) {
-                        PhotosPicker(selection: $avatarItem, matching: .images) {
-                            Group {
-                                if let avatarImage {
-                                    Image(uiImage: avatarImage).resizable().scaledToFill()
-                                } else {
-                                    ZStack {
-                                        Circle().fill(Color.primary.opacity(0.10))
-                                        Image(systemName: "headphones").font(.title2).foregroundStyle(Color.primary)
-                                    }
-                                }
-                            }
-                            .frame(width: 64, height: 64).clipShape(Circle())
-                        }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("主人").font(.title3.weight(.semibold))
-                            Text("点头像可换图 · 今日已听 \(fmtDuration(store.todaySeconds))")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                    }
-                    .padding(18)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: TBStyle.cardRadius, style: .continuous))
-
                     Text("我的听书").font(.subheadline).foregroundStyle(.secondary).padding(.leading, 6)
                     VStack(spacing: 0) {
                         NavigationLink { HistoryList(player: player, store: store) } label: {
@@ -3372,16 +3378,6 @@ struct MineView: View {
             .onAppear {
                 let all = (try? FileManager.default.contentsOfDirectory(atPath: documentsDir().path)) ?? []
                 downloadCount = all.filter { $0.hasSuffix(".m4a") }.count
-                if avatarImage == nil, let d = try? Data(contentsOf: avatarURL) { avatarImage = UIImage(data: d) }
-            }
-            .onChange(of: avatarItem) { _, item in
-                Task {
-                    if let data = try? await item?.loadTransferable(type: Data.self),
-                       let img = UIImage(data: data) {
-                        avatarImage = img
-                        if let jpg = img.jpegData(compressionQuality: 0.85) { try? jpg.write(to: avatarURL) }
-                    }
-                }
             }
         }
     }
@@ -3573,11 +3569,21 @@ struct PlayerView: View {
     @State var appeared = false
     @State var sheetAppeared = false
     @State var outputName = "iPhone"
-    /// 当前音频输出设备名（iPhone / AirPods 等），路由变化时刷新
+    @State var outputIsHeadphones = false
+    /// 当前音频输出设备名，路由变化时刷新；照 Apple Music 左下角：
+    /// 本机扬声器显示手机图标 +「iPhone」，外接耳机/蓝牙显示耳机图标 + 设备名
     func refreshOutputName() {
-        if let name = AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName,
-           !name.isEmpty {
-            outputName = name
+        guard let port = AVAudioSession.sharedInstance().currentRoute.outputs.first else { return }
+        switch port.portType {
+        case .headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
+            outputIsHeadphones = true
+            if !port.portName.isEmpty {
+                outputName = port.portName
+            }
+        default:
+            // 本机输出（内置扬声器等）：固定显示 iPhone，不用系统给的「扬声器」字样
+            outputIsHeadphones = false
+            outputName = "iPhone"
         }
     }
     func fmt(_ t: Double) -> String {
@@ -3656,13 +3662,16 @@ struct PlayerView: View {
                 .ignoresSafeArea()
 
             // 间距全部显式固定（Apple Music 均匀节奏），不用 VStack 统一 spacing 叠加。
-            // 唯一弹性空隙放在顶部把手与封面之间：封面+章节名称整体下移靠近进度条，
-            // 进度条及以下板块位置不变，仍整体靠页面最下方。
+            // 封面上下各放一个弹性 Spacer（等分额外高度）：专辑封面在顶部把手与
+            // 章节名称之间的空白区域里垂直居中，上下空隙大致均分，看起来协调；
+            // 章节名称仍靠近进度条，进度条及以下板块间距节奏不变。
+            // 整体上移一点：底部留白 20pt（安全区上方留呼吸），封面上下弹性
+            // 空隙自动各收约 8pt，封面仍大致居中、不贴顶。
             GeometryReader { geo in
             VStack(spacing: 0) {
                 Capsule().fill(.white.opacity(0.45)).frame(width: 40, height: 5)
                     .padding(.top, 8)
-                // 全部额外高度留在这里，封面和标题整体下移
+                // 封面上方弹性空隙（与封面下方 Spacer 等分）
                 Spacer(minLength: 12)
                 if let book = player.book {
                     CoverImage(url: book.cover, maxPixel: 700)
@@ -3672,7 +3681,9 @@ struct PlayerView: View {
                         .shadow(color: .black.opacity(0.5), radius: 28, y: 12)
                         .scaleEffect(player.playing ? 1.0 : 0.92)
                         .animation(.spring(response: 0.55, dampingFraction: 0.82), value: player.playing)
-                    Color.clear.frame(height: 16)
+                    // 封面下方弹性空隙（与上方 Spacer 等分，封面居中；
+                    // 最小 16pt 保证小屏幕封面与章节名称不重叠）
+                    Spacer(minLength: 16)
                     HStack(alignment: .center, spacing: 16) {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(player.title)
@@ -3724,7 +3735,7 @@ struct PlayerView: View {
                         }
                     }
                 }
-                // 标题与进度条之间只留固定小间距，封面+标题紧靠进度条
+                // 标题与进度条之间只留固定小间距，章节名称仍靠近进度条
                 Color.clear.frame(height: 14)
                 // Apple Music 同款进度条：粗胶囊轨道、无滑块；拖动只更新显示，松手才跳转，点按可跳转
                 VStack(spacing: 6) {
@@ -3761,59 +3772,63 @@ struct PlayerView: View {
                     .font(.system(size: 13).monospacedDigit()).foregroundStyle(.white.opacity(0.55))
                 }
                 .padding(.top, 14)
-                // 按钮行：与进度条/音量条的视觉空隙均匀（计入按钮框与音量轨的居中留白后两段同为约43pt）
-                HStack {
+                // 按钮行：只留上一集/暂停/下一集居中均匀分布（Apple Music 间距）；与进度条/音量条视觉空隙均匀
+                HStack(spacing: 44) {
                     Button { player.prev() } label: {
                         Image(systemName: "backward.fill").font(.system(size: 30)).foregroundStyle(.white)
                             .frame(width: 58, height: 56)
                     }
-                    Spacer()
-                    Button { player.skip(-15) } label: {
-                        Image(systemName: "gobackward.15").font(.title2).foregroundStyle(.white.opacity(0.9))
-                            .frame(width: 52, height: 56)
-                    }
-                    Spacer()
                     Button { player.toggle() } label: {
                         Image(systemName: player.playing ? "pause.fill" : "play.fill")
                             .font(.system(size: 54)).foregroundStyle(.white)
                             .frame(width: 84, height: 72)
                     }
-                    Spacer()
-                    Button { player.skip(15) } label: {
-                        Image(systemName: "goforward.15").font(.title2).foregroundStyle(.white.opacity(0.9))
-                            .frame(width: 52, height: 56)
-                    }
-                    Spacer()
                     Button { player.next() } label: {
                         Image(systemName: "forward.fill").font(.system(size: 30)).foregroundStyle(.white)
                             .frame(width: 58, height: 56)
                     }
                 }
+                .frame(maxWidth: .infinity)
                 .padding(.top, 34)
                 // Apple Music 同款音量条：小喇叭 + 粗胶囊轨道 + 大喇叭
-                HStack(spacing: 10) {
-                    Image(systemName: "speaker.fill").font(.system(size: 12))
+                // 两侧图标与轨道统一 32pt 行高、固定宽度框内垂直居中，
+                // 图标中心与 7.5pt 轨道中心同一水平线，避免大小喇叭高低错位
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "speaker.fill")
+                        .font(.system(size: 12))
+                        .frame(width: 18, height: 32, alignment: .center)
                     VolumeView().frame(height: 32)
-                    Image(systemName: "speaker.wave.3.fill").font(.system(size: 15))
-                }.foregroundStyle(.white.opacity(0.55))
+                    Image(systemName: "speaker.wave.3.fill")
+                        .font(.system(size: 15))
+                        .frame(width: 22, height: 32, alignment: .center)
+                }
+                .frame(height: 32)
+                .foregroundStyle(.white.opacity(0.55))
                 // 音量条下移：与按钮行拉开，贴近下方底部功能键行
                 .padding(.top, 30)
                 // 底部一行（Apple Music 式）：左下音频输出选择，右下定时/选集紧凑图标（倍速/下载在 … 更多菜单）
                 HStack(alignment: .center, spacing: 8) {
-                    // 左下（Apple Music 同款）：输出图标在左、设备名在右，同一行灰白小字，
-                    // 图标与文字视觉居中对齐，无圆形底；点按图标弹出系统输出选择
+                    // 左下（Apple Music 同款）：本机输出手机图标 +「iPhone」，外接耳机/蓝牙
+                    // 耳机图标 + 设备名并变纯白；同一行灰白小字，图标与文字视觉居中对齐，无圆形底。
+                    // 透明 AVRoutePickerView 覆盖整行承接点按，弹出系统输出选择
                     HStack(alignment: .center, spacing: 6) {
-                        RoutePickerView()
-                            .frame(width: 20, height: 20)
+                        Image(systemName: outputIsHeadphones ? "headphones" : "iphone")
+                            .font(.system(size: 19))
+                            .frame(width: 22, height: 40, alignment: .center)
                         Text(outputName)
                             .font(.system(size: 14, weight: .medium))
                             .lineLimit(1).truncationMode(.tail)
                             .frame(maxWidth: 120, alignment: .leading)
                     }
-                    .foregroundStyle(.white.opacity(0.7))
+                    .foregroundStyle(outputIsHeadphones ? .white : .white.opacity(0.7))
                     .frame(height: 40)
                     .contentShape(Rectangle())
-                    .accessibilityLabel("音频输出，当前 \(outputName)，点按切换")
+                    .accessibilityHidden(true)
+                    .overlay {
+                        RoutePickerView()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .accessibilityLabel("音频输出，当前 \(outputName)，点按切换")
+                    }
                     Spacer(minLength: 8)
                     // 右下：只留定时、选集两个纯小图标靠右对齐（倍速/下载已集成到标题旁 … 更多菜单）
                     HStack(alignment: .center, spacing: 0) {
@@ -3859,7 +3874,7 @@ struct PlayerView: View {
                 }
                 // 音量条紧贴底部功能键，只留 6pt 小间距
                 .padding(.top, 6)
-                // 下载提示浮在底部行上方显示，不占布局高度，底部行贴底不留白
+                // 下载提示浮在底部行上方显示，不占布局高度
                 .overlay(alignment: .top) {
                     if !player.downloadMsg.isEmpty {
                         Text(player.downloadMsg)
@@ -3871,7 +3886,8 @@ struct PlayerView: View {
                 .animation(.easeInOut(duration: 0.25), value: player.downloadMsg)
             }
             .padding(.horizontal, 28)
-            .padding(.bottom, 4)
+            // 整体上移一点：底部留白 4 → 20pt，不再太靠下
+            .padding(.bottom, 20)
             .opacity(appeared ? 1 : 0)
             .scaleEffect(appeared ? 1 : 0.96)
             .offset(y: dragOffset + (appeared ? 0 : 30))
@@ -3918,7 +3934,8 @@ struct PlayerView: View {
                     if let book = player.book {
                         ChapterPickerView(book: book,
                                           chapters: sheetChapters.isEmpty ? player.chapters : sheetChapters,
-                                          player: player, store: store, scrollProxy: proxy) { i in
+                                          player: player, store: store, scrollProxy: proxy,
+                                          autoScrollToCurrent: true) { i in
                             if player.chapters.isEmpty { player.chapters = sheetChapters }
                             player.playChapter(at: i)
                             showChapters = false
