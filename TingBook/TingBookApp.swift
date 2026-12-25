@@ -285,7 +285,10 @@ final class Player: ObservableObject {
     var currentChapterId = 0
     var resumePosition: Double = 0
     var tickCount = 0
-    var artworkBookId = ""
+    var artworkBookId = "" // 正在下载封面的书 id，避免重复下载
+    var cachedArtwork: MPMediaItemArtwork? // 锁屏封面按书缓存，同一本书只创建一次并复用
+    var cachedArtworkBookId = ""
+    var remoteCommandsConfigured = false
     weak var store: Store?
 
     var hasContent: Bool { book != nil && !title.isEmpty }
@@ -383,7 +386,10 @@ final class Player: ObservableObject {
             if t.isFinite && abs(t - self.current) > 0.01 { self.current = t }
             let d = av.currentItem?.duration.seconds ?? 0
             if d.isFinite && d > 0 {
+                let hadDuration = self.duration > 0
                 if abs(d - self.duration) > 0.01 { self.duration = d }
+                // 总时长刚拿到时补更新一次锁屏（之后靠系统推算，不再定时刷新）
+                if !hadDuration { self.updateNowPlaying() }
                 let p = self.current / d
                 if abs(p - self.progress) > 0.0005 { self.progress = p }
             }
@@ -392,7 +398,9 @@ final class Player: ObservableObject {
                 // 听书统计攒 5 秒再写一次，不每跳都触发 Store 全量刷新
                 if self.tickCount % 10 == 0 {
                     self.store?.addListeningTime(5)
-                    self.saveResume(); self.updateNowPlaying()
+                    self.saveResume()
+                    // 不再定时刷新 Now Playing：系统会按 rate + elapsed 自行推算锁屏进度，
+                    // 每 5 秒整表重写会让锁屏封面闪烁。只在播放/暂停/seek/切集/倍速时更新。
                 }
             }
         }
@@ -427,6 +435,7 @@ final class Player: ObservableObject {
         let target = max(0, av.currentTime().seconds + seconds)
         av.seek(to: CMTime(seconds: target, preferredTimescale: 600))
         current = target
+        updateNowPlaying(elapsedOverride: target)
     }
     func seek(toFraction f: Double) {
         guard duration > 0 else { return }
@@ -435,6 +444,7 @@ final class Player: ObservableObject {
         current = target
         progress = f
         saveResume()
+        updateNowPlaying(elapsedOverride: target)
     }
     func setRate(_ r: Float) {
         rate = r
@@ -477,51 +487,78 @@ final class Player: ObservableObject {
             }
         }
     }
-    func updateNowPlaying() {
+    func updateNowPlaying(elapsedOverride: Double? = nil) {
         guard let book else { return }
+        // 封面 artwork 按书缓存：同一本书只创建一次 MPMediaItemArtwork 并复用，换书才更新。
+        // 关键：封面必须和标题/进度在同一次赋值里带齐，绝不先写无封面信息再补写，
+        // 否则锁屏封面会消失/变暗一下再回来（每 5 秒闪一次的根因）。
+        var artwork: MPMediaItemArtwork?
+        if cachedArtworkBookId == book.id {
+            artwork = cachedArtwork
+        }
+        if artwork == nil, let img = CoverImageLoader.shared.cached(book.cover, maxPixel: 600) {
+            let art = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+            cachedArtwork = art
+            cachedArtworkBookId = book.id
+            artwork = art
+        }
+        if artwork == nil, !book.cover.isEmpty {
+            // 新书封面还没下载好：保留上一张封面，不写入空/占位，避免闪烁
+            artwork = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork
+        }
         var info: [String: Any] = [MPMediaItemPropertyTitle: title,
                                    MPMediaItemPropertyArtist: book.title,
                                    MPNowPlayingInfoPropertyPlaybackRate: playing ? Double(rate) : 0.0]
+        if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
         let itemDur = av?.currentItem?.duration.seconds ?? 0
         let chDur = chapters.indices.contains(index) ? chapters[index].duration : 0
         let dur = (itemDur.isFinite && itemDur > 0) ? itemDur : chDur
         if dur > 0 { info[MPMediaItemPropertyPlaybackDuration] = dur; if duration == 0 { duration = dur } }
-        if let t = av?.currentTime().seconds, t.isFinite { info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = t }
+        let elapsed = elapsedOverride ?? av?.currentTime().seconds ?? current
+        if elapsed.isFinite { info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = max(0, elapsed) }
+        // 只赋值一次，带齐 artwork；系统按 rate + elapsed 自行推算进度，无需定时刷新
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        // 锁屏封面只在换书时下载一次（走降采样缓存），不每 5 秒重复拉
-        if artworkBookId != book.id, !book.cover.isEmpty {
+        MPNowPlayingInfoCenter.default().playbackState = playing ? .playing : .paused
+        // 封面未缓存时异步下载一次（走降采样缓存），下好后缓存 artwork 并整体更新一次
+        if cachedArtworkBookId != book.id, artworkBookId != book.id, !book.cover.isEmpty {
             artworkBookId = book.id
+            let bookId = book.id
             let cover = book.cover
             Task {
-                guard let img = await CoverImageLoader.shared.image(cover, maxPixel: 600) else { return }
+                let img = await CoverImageLoader.shared.image(cover, maxPixel: 600)
                 await MainActor.run {
-                    var i = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-                    i[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo = i
+                    guard self.book?.id == bookId else { return }
+                    if let img {
+                        self.cachedArtwork = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+                        self.cachedArtworkBookId = bookId
+                        self.updateNowPlaying()
+                    } else if self.artworkBookId == bookId {
+                        self.artworkBookId = "" // 下载失败允许下次更新时重试
+                    }
                 }
             }
-        } else if let img = CoverImageLoader.shared.cached(book.cover, maxPixel: 600) {
-            var i = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-            i[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = i
         }
-        let c = MPRemoteCommandCenter.shared()
-        c.playCommand.isEnabled = true
-        c.pauseCommand.isEnabled = true
-        c.nextTrackCommand.isEnabled = true
-        c.previousTrackCommand.isEnabled = true
-        c.playCommand.removeTarget(nil)
-        c.pauseCommand.removeTarget(nil)
-        c.nextTrackCommand.removeTarget(nil)
-        c.previousTrackCommand.removeTarget(nil)
-        c.playCommand.addTarget { [weak self] _ in
-            guard let self else { return .commandFailed }
-            if self.av == nil { self.resumePlay() } else { self.av?.play(); self.av?.rate = self.rate; self.playing = true }
-            return .success
+        // 远程控制只注册一次，不再每次更新都 remove/add target
+        if !remoteCommandsConfigured {
+            remoteCommandsConfigured = true
+            let c = MPRemoteCommandCenter.shared()
+            c.playCommand.isEnabled = true
+            c.pauseCommand.isEnabled = true
+            c.nextTrackCommand.isEnabled = true
+            c.previousTrackCommand.isEnabled = true
+            c.playCommand.addTarget { [weak self] _ in
+                guard let self else { return .commandFailed }
+                if self.av == nil { self.resumePlay() } else { self.av?.play(); self.av?.rate = self.rate; self.playing = true; self.updateNowPlaying() }
+                return .success
+            }
+            c.pauseCommand.addTarget { [weak self] _ in
+                guard let self else { return .commandFailed }
+                self.av?.pause(); self.playing = false; self.saveResume(); self.updateNowPlaying()
+                return .success
+            }
+            c.nextTrackCommand.addTarget { [weak self] _ in self?.next(); return .success }
+            c.previousTrackCommand.addTarget { [weak self] _ in self?.prev(); return .success }
         }
-        c.pauseCommand.addTarget { [weak self] _ in self?.av?.pause(); self?.playing = false; self?.saveResume(); return .success }
-        c.nextTrackCommand.addTarget { [weak self] _ in self?.next(); return .success }
-        c.previousTrackCommand.addTarget { [weak self] _ in self?.prev(); return .success }
     }
 }
 
