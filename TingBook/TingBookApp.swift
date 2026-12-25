@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import AVFoundation
 import MediaPlayer
 import UniformTypeIdentifiers
@@ -785,12 +786,36 @@ struct SkeletonChapterList: View {
 }
 
 struct VolumeView: UIViewRepresentable {
-    func makeUIView(context: Context) -> MPVolumeView {
-        let v = MPVolumeView(frame: .zero)
+    // Apple Music 同款音量条：粗胶囊轨道（高 7.5）、白色已填充 + 半透明白剩余、无滑块。
+    // 用 MPVolumeView 官方的轨道/滑块图片接口定制，仍真正控制系统音量，
+    // 且系统默认细轨道不会露出来。
+    private func trackImage(color: UIColor, height: CGFloat = 7.5) -> UIImage {
+        let cap = height / 2
+        let size = CGSize(width: height * 2, height: height)
+        let img = UIGraphicsImageRenderer(size: size).image { _ in
+            color.setFill()
+            UIBezierPath(roundedRect: CGRect(origin: .zero, size: size),
+                         cornerRadius: cap).fill()
+        }
+        return img.resizableImage(withCapInsets: UIEdgeInsets(top: 0, left: cap, bottom: 0, right: cap),
+                                  resizingMode: .stretch)
+    }
+    private func style(_ v: MPVolumeView) {
         v.showsRouteButton = false
         v.tintColor = .white
+        v.setMinimumVolumeSliderImage(trackImage(color: .white), for: .normal)
+        v.setMaximumVolumeSliderImage(trackImage(color: UIColor.white.withAlphaComponent(0.30)), for: .normal)
+        // 透明滑块：看不见 knob，轨道填充端头就是胶囊圆头，和截图一致
+        let thumb = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 7.5)).image { _ in }
+        v.setVolumeThumbImage(thumb, for: .normal)
+        v.setVolumeThumbImage(thumb, for: .highlighted)
+    }
+    func makeUIView(context: Context) -> MPVolumeView {
+        let v = MPVolumeView(frame: .zero)
+        style(v)
         return v
     }
+    // 只在创建时定制一次：update 时反复换轨道图片会打断拖动/闪烁
     func updateUIView(_ uiView: MPVolumeView, context: Context) {}
 }
 
@@ -1668,31 +1693,19 @@ struct PlayerView: View {
                         }
                     }
                 }
-                // 拖动时放大显示时间（占位固定高度，不跳动）
-                Text(fmt(shownTime))
-                    .font(.title2.weight(.bold).monospacedDigit()).foregroundStyle(.white)
-                    .padding(.horizontal, 18).padding(.vertical, 7)
-                    .background(.white.opacity(0.18), in: Capsule())
-                    .opacity(dragging ? 1 : 0)
-                    .scaleEffect(dragging ? 1 : 0.8)
-                    .animation(.spring(response: 0.3, dampingFraction: 0.8), value: dragging)
-                    .frame(height: 42)
-                // 细进度条：拖动只更新显示，松手才跳转
-                VStack(spacing: 7) {
+                // Apple Music 同款进度条：粗胶囊轨道、无滑块；拖动只更新显示，松手才跳转，点按可跳转
+                VStack(spacing: 6) {
                     GeometryReader { geo in
                         let frac = min(max(dragging ? dragValue : player.progress, 0), 1)
+                        let trackH: CGFloat = dragging ? 10 : 7.5
                         ZStack(alignment: .leading) {
-                            Capsule().fill(.white.opacity(0.28)).frame(height: dragging ? 7 : 5)
+                            Capsule().fill(.white.opacity(0.30)).frame(height: trackH)
                             Capsule().fill(.white)
-                                .frame(width: max(5, geo.size.width * frac), height: dragging ? 7 : 5)
-                            if dragging {
-                                Circle().fill(.white).frame(width: 16, height: 16)
-                                    .offset(x: min(max(geo.size.width * frac - 8, 0), geo.size.width - 16))
-                                    .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
-                            }
+                                .frame(width: max(trackH, geo.size.width * frac), height: trackH)
                         }
-                        .frame(height: 28)
+                        .frame(height: 32)
                         .contentShape(Rectangle())
+                        .animation(.spring(response: 0.3, dampingFraction: 0.85), value: dragging)
                         .gesture(
                             DragGesture(minimumDistance: 0)
                                 .onChanged { v in
@@ -1705,14 +1718,16 @@ struct PlayerView: View {
                                 }
                         )
                     }
-                    .frame(height: 28)
+                    .frame(height: 32)
+                    // 左已播放 / 右总时长（和截图一致，不显示剩余时间，中间不放任何胶囊）
                     HStack {
                         Text(fmt(shownTime))
                         Spacer()
-                        Text("-" + fmt(max(0, player.duration - shownTime)))
+                        Text(player.duration > 0 ? fmt(player.duration) : "--:--")
                     }
-                    .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.6))
+                    .font(.system(size: 13).monospacedDigit()).foregroundStyle(.white.opacity(0.55))
                 }
+                .padding(.top, 10)
                 HStack {
                     Button { player.prev() } label: {
                         Image(systemName: "backward.fill").font(.system(size: 30)).foregroundStyle(.white)
@@ -1740,11 +1755,12 @@ struct PlayerView: View {
                             .frame(width: 58, height: 64)
                     }
                 }
-                HStack(spacing: 12) {
-                    Image(systemName: "speaker.fill").font(.caption)
-                    VolumeView().frame(height: 28)
-                    Image(systemName: "speaker.wave.3.fill").font(.caption)
-                }.foregroundStyle(.white.opacity(0.65))
+                // Apple Music 同款音量条：小喇叭 + 粗胶囊轨道 + 大喇叭
+                HStack(spacing: 10) {
+                    Image(systemName: "speaker.fill").font(.system(size: 12))
+                    VolumeView().frame(height: 32)
+                    Image(systemName: "speaker.wave.3.fill").font(.system(size: 15))
+                }.foregroundStyle(.white.opacity(0.55))
                 // 底部一排小图标：倍速 / 定时 / 选集 / 下载
                 HStack(alignment: .top, spacing: 0) {
                     Menu {
