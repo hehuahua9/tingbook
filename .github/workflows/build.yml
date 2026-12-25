@@ -1,5 +1,7 @@
 name: Build IPA
 on: [workflow_dispatch, push]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: macos-latest
@@ -10,3 +12,9 @@ jobs:
       - run: mkdir -p Payload && cp -r build/Build/Products/Release-iphoneos/TingBook.app Payload/ && zip -r TingBook.ipa Payload
       - uses: actions/upload-artifact@v4
         with: {name: TingBook-IPA, path: TingBook.ipa}
+      - name: Publish IPA to Release (direct download, no unzip)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" TingBook.ipa --title "听书 $TAG" --notes "TingBook.ipa 直接下载，无需解压。导入 LCSign 签名安装。" || gh release upload "$TAG" TingBook.ipa --clobber
