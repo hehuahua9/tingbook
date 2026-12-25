@@ -3887,6 +3887,7 @@ struct RootView: View {
 // MARK: - Player page
 
 struct PlayerView: View {
+    @Environment(\.dismiss) var dismiss
     @ObservedObject var player: Player
     @ObservedObject var store: Store
     @State var dragValue: Double = 0
