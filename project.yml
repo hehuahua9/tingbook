@@ -53,6 +53,7 @@ targets:
       - path: TingBookWidget
         excludes: ["**/*.entitlements"]
       - path: TingBook/TingBookActivityAttributes.swift
+      - path: TingBook/TingBookIntents.swift
     resources: [TingBookWidget/TingBookWidget.entitlements]
     settings:
       base:
