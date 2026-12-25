@@ -7,8 +7,6 @@ import UniformTypeIdentifiers
 import ImageIO
 import JavaScriptCore
 import Network
-import WidgetKit
-import ActivityKit
 
 // 版本号：打包时由 GitHub run_number 自动递增注入（1.0.<run_number>，build 号同值）。
 // 读不到（旧包/异常）显示未知，不崩。主人靠它确认装的是不是新版。
@@ -28,12 +26,6 @@ enum AppVersion {
         // 灵动岛/锁屏媒体按钮也随 App 强调色走黑白。
         UIView.appearance().tintColor = .label
         UISwitch.appearance().onTintColor = .label
-        // 小组件播放/暂停、下一集意图（AudioPlaybackIntent）在主 App 进程后台执行：
-        // 启动即接线单例并注册闭包，App 被杀后点小组件按钮唤醒也能直接控制播放。
-        Player.shared.store = Store.shared
-        if Store.shared.sourceActive { Player.shared.restoreFromStore() }
-        TingBookIntentHandler.togglePlay = { Player.shared.toggle() }
-        TingBookIntentHandler.nextEpisode = { Player.shared.next() }
     }
     var body: some Scene { WindowGroup { RootView().tint(.primary) } }
 }
@@ -63,102 +55,6 @@ struct Book: Identifiable, Hashable, Codable {
 }
 struct Chapter: Identifiable, Hashable { let id: Int; let title: String; var duration: Double = 0; var url: String = "" }
 
-// MARK: - 桌面小组件同步（App Group 共享数据）
-// 主 App 把播放状态写入 App Group 的共享 UserDefaults，小组件扩展读取显示。
-// App Group 未授权（未签名/签名未勾选/模拟器）时 UserDefaults(suiteName:) 可能仍返回对象
-// 但扩展读不到；这里全程静默降级，绝不影响播放。进度同步节流，避免频繁 reload 时间线。
-enum WidgetSync {
-    static let appGroupId = "group.8b9a62a8a6a3b04f.1"
-    private static var lastSyncAt: Date = .distantPast
-    private static var lastSignature = ""
-
-    static func sync(bookTitle: String, chapterTitle: String, episode: Int, coverURL: String,
-                     playing: Bool, current: Double, duration: Double, rate: Double = 1,
-                     force: Bool = false) {
-        guard !bookTitle.isEmpty else { return }
-        let signature = "\(bookTitle)|\(chapterTitle)|\(episode)|\(playing)"
-        let now = Date()
-        // 状态（书/集/播放暂停）变化立即同步；仅进度变化时最多 30 秒同步一次
-        if !force, signature == lastSignature, now.timeIntervalSince(lastSyncAt) < 30 { return }
-        lastSignature = signature
-        lastSyncAt = now
-        guard let d = UserDefaults(suiteName: appGroupId) else { return }
-        d.set(bookTitle, forKey: "widget.bookTitle")
-        d.set(chapterTitle, forKey: "widget.chapterTitle")
-        d.set(episode, forKey: "widget.episode")
-        d.set(coverURL, forKey: "widget.coverURL")
-        d.set(playing, forKey: "widget.playing")
-        d.set(current.isFinite ? max(0, current) : 0, forKey: "widget.current")
-        d.set(duration.isFinite ? max(0, duration) : 0, forKey: "widget.duration")
-        d.set(now.timeIntervalSince1970, forKey: "widget.updatedAt")
-        // 进度自动走：写入按倍速折算的起止时间，小组件用
-        // ProgressView(timerInterval:) 由系统推进，暂停/无时长时清零静止显示。
-        let r = rate > 0 ? rate : 1
-        if playing, duration > 0, current < duration {
-            let start = now.addingTimeInterval(-max(0, current) / r)
-            d.set(start.timeIntervalSince1970, forKey: "widget.startAt")
-            d.set(start.addingTimeInterval(duration / r).timeIntervalSince1970, forKey: "widget.endAt")
-        } else {
-            d.set(0, forKey: "widget.startAt")
-            d.set(0, forKey: "widget.endAt")
-        }
-        d.synchronize()
-        WidgetCenter.shared.reloadAllTimelines()
-        cacheCoverIfNeeded(coverURL)
-    }
-
-    /// 封面缓存到 App Group 容器：小组件直接读本地文件做模糊背景/封面，
-    /// 不必每次刷新都联网下载（扩展网络与内存都受限）。同 URL 只下一次。
-    private static var cachingCoverURL = ""
-    static func coverCacheURL() -> URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupId)?
-            .appendingPathComponent("widget-cover.img")
-    }
-    private static func cacheCoverIfNeeded(_ coverURL: String) {
-        guard let d = UserDefaults(suiteName: appGroupId),
-              !coverURL.isEmpty, coverURL != cachingCoverURL,
-              let url = URL(string: coverURL), url.scheme == "http" || url.scheme == "https",
-              let file = coverCacheURL() else { return }
-        if d.string(forKey: "widget.coverFileURL") == coverURL,
-           FileManager.default.fileExists(atPath: file.path) { return }
-        cachingCoverURL = coverURL
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 10
-        URLSession.shared.dataTask(with: req) { data, _, _ in
-            DispatchQueue.main.async { cachingCoverURL = "" }
-            guard let data, UIImage(data: data) != nil else { return }
-            try? data.write(to: file, options: .atomic)
-            d.set(coverURL, forKey: "widget.coverFileURL")
-            d.synchronize()
-            WidgetCenter.shared.reloadAllTimelines()
-        }.resume()
-    }
-
-    /// 清除源/停播时只标记暂停，保留最后听的书供小组件显示
-    static func markPaused() {
-        lastSignature = ""
-        guard let d = UserDefaults(suiteName: appGroupId) else { return }
-        d.set(false, forKey: "widget.playing")
-        d.set(0, forKey: "widget.startAt")
-        d.set(0, forKey: "widget.endAt")
-        d.set(Date().timeIntervalSince1970, forKey: "widget.updatedAt")
-        d.synchronize()
-        WidgetCenter.shared.reloadAllTimelines()
-    }
-
-    /// 小组件诊断：容器是否可达、共享数据回读书名、组 ID。
-    /// 容器不可达通常说明签名时主 App/扩展未拿到 App Group 权限。
-    static func diagnostic() -> (containerReachable: Bool, bookTitle: String) {
-        let container = FileManager.default
-            .containerURL(forSecurityApplicationGroupIdentifier: appGroupId)
-        let reachable = container.map {
-            FileManager.default.fileExists(atPath: $0.path)
-        } ?? false
-        let title = UserDefaults(suiteName: appGroupId)?
-            .string(forKey: "widget.bookTitle") ?? ""
-        return (reachable, title)
-    }
-}
 struct HistoryItem: Identifiable, Codable {
     var id: String { book.id }
     let book: Book
@@ -1057,7 +953,7 @@ func extractDominantColor(from image: UIImage) -> CoverRGB? {
 // MARK: - Store
 
 final class Store: ObservableObject {
-    static let shared = Store() // 小组件意图后台唤醒与界面共用同一实例
+    static let shared = Store()
     @Published var shelf: [Book] = [] { didSet { save(shelf, "shelf") } }
     @Published var history: [HistoryItem] = [] { didSet { save(history, "history") } }
     @Published var sourceName: String = UserDefaults.standard.string(forKey: "sourceName") ?? "未导入源" {
@@ -1192,12 +1088,6 @@ final class Store: ObservableObject {
         UserDefaults.standard.object(forKey: "preloadNextEnabled") as? Bool ?? true {
         didSet { UserDefaults.standard.set(preloadNextEnabled, forKey: "preloadNextEnabled") }
     }
-    /// 实时活动（灵动岛/锁屏卡片，默认开）：点按跳回听书，弥补重签后系统
-    /// 「正在播放」点灵动岛无法跳转。关掉立即结束已有活动且播放不再启动。
-    @Published var liveActivityEnabled: Bool =
-        UserDefaults.standard.object(forKey: "liveActivityEnabled") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(liveActivityEnabled, forKey: "liveActivityEnabled") }
-    }
     @Published var todaySeconds: Double = 0
     @Published var totalSeconds: Double = UserDefaults.standard.double(forKey: "totalSeconds")
 
@@ -1309,7 +1199,6 @@ final class Store: ObservableObject {
         var appearanceMode: Int?
         var fontSizeLevel: Int?
         var autoResumeOnLaunch: Bool?
-        var liveActivityEnabled: Bool?
         var preloadNextEnabled: Bool?
     }
     struct BackupResume: Codable {
@@ -1362,7 +1251,7 @@ final class Store: ObservableObject {
                 showEpisodeInNowPlaying: showEpisodeInNowPlaying,
                 downloadWiFiOnly: downloadWiFiOnly, appearanceMode: appearanceMode,
                 fontSizeLevel: fontSizeLevel, autoResumeOnLaunch: autoResumeOnLaunch,
-                liveActivityEnabled: liveActivityEnabled, preloadNextEnabled: preloadNextEnabled),
+                preloadNextEnabled: preloadNextEnabled),
             resume: BackupResume(
                 book: resumeBook,
                 chapterId: defaults.object(forKey: "lastChapterId") as? Int,
@@ -1434,7 +1323,6 @@ final class Store: ObservableObject {
             if let v = s.appearanceMode { appearanceMode = min(max(v, 0), 2) }
             if let v = s.fontSizeLevel { fontSizeLevel = min(max(v, 0), 2) }
             if let v = s.autoResumeOnLaunch { autoResumeOnLaunch = v }
-            if let v = s.liveActivityEnabled { liveActivityEnabled = v }
             if let v = s.preloadNextEnabled { preloadNextEnabled = v }
         }
         if let r = backup.resume {
@@ -1480,7 +1368,7 @@ final class Store: ObservableObject {
 // MARK: - Player
 
 final class Player: ObservableObject {
-    static let shared = Player() // 小组件意图后台唤醒与界面共用同一实例
+    static let shared = Player()
     @Published var title = ""
     @Published var playing = false
     @Published var progress: Double = 0
@@ -1503,8 +1391,6 @@ final class Player: ObservableObject {
     var cachedArtwork: MPMediaItemArtwork? // 锁屏封面按书缓存，同一本书只创建一次并复用
     var cachedArtworkBookId = ""
     var remoteCommandsConfigured = false
-    var liveActivity: Activity<TingBookActivityAttributes>? // 当前实时活动（灵动岛/锁屏卡片）
-    var lastLiveActivitySignature = "" // 节流：状态没变不重复 update
     weak var store: Store?
     // 音频打断自动恢复：微信/QQ 发语音录音、来电、其他 App 播放音乐/视频时，
     // 系统会打断我们的播放（听书只播放不用麦克风，无法也不应阻止对方录音）。
@@ -1528,10 +1414,6 @@ final class Player: ObservableObject {
             DispatchQueue.main.async { self?.isOnWiFi = wifi }
         }
         pathMonitor.start(queue: DispatchQueue(label: "tingbook.pathmonitor"))
-        // 设置里关了实时活动：启动时清掉上次遗留的活动，不让它挂在灵动岛上
-        if !(UserDefaults.standard.object(forKey: "liveActivityEnabled") as? Bool ?? true) {
-            endLiveActivity()
-        }
         let nc = NotificationCenter.default
         audioObservers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
             self?.handleInterruption(n)
@@ -1664,8 +1546,6 @@ final class Player: ObservableObject {
         currentChapterId = 0
         current = 0; progress = 0; duration = 0
         downloading = false; downloadMsg = ""
-        WidgetSync.markPaused()
-        endLiveActivity() // 清除源/停播：实时活动一并消失
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
         deactivateAudioSession()
@@ -1681,8 +1561,6 @@ final class Player: ObservableObject {
         currentChapterId = UserDefaults.standard.integer(forKey: "lastChapterId")
         resumePosition = UserDefaults.standard.double(forKey: "lastPosition")
         current = resumePosition
-        WidgetSync.sync(bookTitle: b.title, chapterTitle: title, episode: currentChapterId,
-                        coverURL: b.cover, playing: false, current: current, duration: 0, force: true)
     }
     func saveResume() {
         guard let book else { return }
@@ -1823,12 +1701,6 @@ final class Player: ObservableObject {
                 if self.tickCount % 10 == 0 {
                     self.store?.addListeningTime(5)
                     self.saveResume()
-                    if let b = self.book {
-                        WidgetSync.sync(bookTitle: b.title, chapterTitle: self.title,
-                                        episode: self.currentChapterId, coverURL: b.cover,
-                                        playing: self.playing, current: self.current,
-                                        duration: self.duration, rate: Double(self.rate))
-                    }
                     // 不再定时刷新 Now Playing：系统会按 rate + elapsed 自行推算锁屏进度，
                     // 每 5 秒整表重写会让锁屏封面闪烁。只在播放/暂停/seek/切集/倍速时更新。
                 }
@@ -1843,7 +1715,6 @@ final class Player: ObservableObject {
             current = 0; progress = 0
             saveResume()
             updateNowPlaying()
-            endLiveActivity() // 定时本集结束停播：活动结束
             return
         }
         if index + 1 < chapters.count {
@@ -1855,7 +1726,6 @@ final class Player: ObservableObject {
             playing = false
             saveResume()
             updateNowPlaying()
-            endLiveActivity() // 播完无下一集：活动结束
             deactivateAudioSession()
         }
     }
@@ -2015,72 +1885,6 @@ final class Player: ObservableObject {
             }
         }
     }
-    // MARK: 实时活动（Live Activity）
-    /// 同步灵动岛/锁屏卡片：播放开始/切集/暂停/恢复/拖动/倍速时由 updateNowPlaying 调用。
-    /// 开关关、未授权、无当前集时静默降级，绝不影响播放。状态签名不变不重复 update，
-    /// 播放进度靠 ContentState 的起止时间由系统自动推进，不每秒刷新。
-    func syncLiveActivity(elapsed: Double, duration dur: Double) {
-        guard store?.liveActivityEnabled ?? true else { endLiveActivity(); return }
-        guard let book, !title.isEmpty || currentChapterId > 0 else { return }
-        let cur = elapsed.isFinite ? max(0, elapsed) : 0
-        let total = dur.isFinite ? max(0, dur) : 0
-        let signature = "\(book.id)|\(currentChapterId)|\(title)|\(playing)|\(rate)|\(Int(cur / 2))|\(Int(total))"
-        // 活动被系统结束/用户划掉后清掉引用，下次状态变化重新启动
-        if let a = liveActivity, a.activityState == .ended || a.activityState == .dismissed {
-            liveActivity = nil
-            lastLiveActivitySignature = ""
-        }
-        if signature == lastLiveActivitySignature, liveActivity != nil { return }
-        lastLiveActivitySignature = signature
-        let now = Date()
-        var startDate: Date?
-        var endDate: Date?
-        if playing, total > cur, rate > 0 {
-            // 按倍速折算墙钟时间：系统 timerInterval 进度与实际播放同步推进
-            startDate = now.addingTimeInterval(-cur / Double(rate))
-            endDate = now.addingTimeInterval((total - cur) / Double(rate))
-        }
-        let state = TingBookActivityAttributes.ContentState(
-            bookTitle: book.title, chapterTitle: title, episode: currentChapterId,
-            coverURL: book.cover, isPlaying: playing,
-            current: cur, duration: total, startDate: startDate, endDate: endDate)
-        let content = ActivityContent(state: state, staleDate: endDate?.addingTimeInterval(3600))
-        if let activity = liveActivity {
-            Task { await activity.update(content) }
-            return
-        }
-        // 未授权（系统设置关了实时活动）静默降级，只保留系统 Now Playing
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        do {
-            let activity = try Activity.request(attributes: TingBookActivityAttributes(),
-                                                content: content, pushType: nil)
-            liveActivity = activity
-            // 清掉上次启动遗留的同类活动，避免灵动岛挂两个
-            for other in Activity<TingBookActivityAttributes>.activities where other.id != activity.id {
-                Task { await other.end(nil, dismissalPolicy: .immediate) }
-            }
-        } catch {
-            liveActivity = nil // 启动失败不崩溃，下次状态变化再试
-            lastLiveActivitySignature = ""
-        }
-    }
-    /// 设置开关打开时立即启动（有当前集即可，含暂停/续播恢复状态）
-    func startLiveActivityIfNeeded() {
-        guard hasContent else { return }
-        lastLiveActivitySignature = ""
-        let itemDur = av?.currentItem?.duration.seconds ?? 0
-        let chDur = chapters.indices.contains(index) ? chapters[index].duration : 0
-        syncLiveActivity(elapsed: current,
-                         duration: (itemDur.isFinite && itemDur > 0) ? itemDur : chDur)
-    }
-    /// 结束全部实时活动（关开关/清源/播完/定时停播）
-    func endLiveActivity() {
-        lastLiveActivitySignature = ""
-        liveActivity = nil
-        for activity in Activity<TingBookActivityAttributes>.activities {
-            Task { await activity.end(nil, dismissalPolicy: .immediate) }
-        }
-    }
     func updateNowPlaying(elapsedOverride: Double? = nil) {
         guard let book else { return }
         // 封面 artwork 按书缓存：同一本书只创建一次 MPMediaItemArtwork 并复用，换书才更新。
@@ -2119,12 +1923,6 @@ final class Player: ObservableObject {
         // 只赋值一次，带齐 artwork；系统按 rate + elapsed 自行推算进度，无需定时刷新
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = playing ? .playing : .paused
-        WidgetSync.sync(bookTitle: book.title, chapterTitle: title, episode: currentChapterId,
-                        coverURL: book.cover, playing: playing,
-                        current: elapsed.isFinite ? max(0, elapsed) : current,
-                        duration: dur, rate: Double(rate), force: true)
-        // 实时活动与 Now Playing 同步更新（状态变化才真正 update，见 syncLiveActivity 节流）
-        syncLiveActivity(elapsed: elapsed.isFinite ? max(0, elapsed) : current, duration: dur)
         // 封面未缓存时异步下载一次（走降采样缓存），下好后缓存 artwork 并整体更新一次
         if cachedArtworkBookId != book.id, artworkBookId != book.id, !book.cover.isEmpty {
             artworkBookId = book.id
@@ -3535,12 +3333,6 @@ struct SettingsView: View {
                         player.updateNowPlaying() // 立即刷新锁屏/灵动岛标题
                     }
                 Toggle("启动自动续播", isOn: $store.autoResumeOnLaunch)
-                Toggle("实时活动", isOn: $store.liveActivityEnabled)
-                    .onChange(of: store.liveActivityEnabled) { _, enabled in
-                        // 关：立即结束已有活动，之后播放不再启动；开：有当前集立即启动
-                        if enabled { player.startLiveActivityIfNeeded() }
-                        else { player.endLiveActivity() }
-                    }
                 Toggle("音量均衡", isOn: $store.volumeBalance)
                 Toggle("提前缓存下一集", isOn: $store.preloadNextEnabled)
                     .onChange(of: store.preloadNextEnabled) { _, enabled in
@@ -3625,27 +3417,6 @@ struct SettingsView: View {
 // MARK: - Mine
 
 struct AboutView: View {
-    @State private var containerReachable = false
-    @State private var sharedBookTitle = ""
-
-    private func refreshDiagnostic() {
-        let result = WidgetSync.diagnostic()
-        containerReachable = result.containerReachable
-        sharedBookTitle = result.bookTitle
-    }
-
-    private func diagnosticRow(_ title: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(title).foregroundStyle(.secondary)
-            Spacer(minLength: 12)
-            Text(value)
-                .foregroundStyle(.primary)
-                .multilineTextAlignment(.trailing)
-                .textSelection(.enabled)
-        }
-        .font(.subheadline)
-    }
-
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
@@ -3658,40 +3429,11 @@ struct AboutView: View {
                 .padding(18)
                 .background(Color(.secondarySystemGroupedBackground),
                             in: RoundedRectangle(cornerRadius: TBStyle.cardRadius, style: .continuous))
-
-                Button {
-                    refreshDiagnostic()
-                } label: {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Label("小组件诊断", systemImage: "square.grid.2x2.fill")
-                                .font(.headline)
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Label("点按刷新", systemImage: "arrow.clockwise")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        diagnosticRow("App Group 容器",
-                                      containerReachable ? "可达" : "不可达")
-                        diagnosticRow("共享数据书名",
-                                      sharedBookTitle.isEmpty ? "空" : sharedBookTitle)
-                        diagnosticRow("组 ID", WidgetSync.appGroupId)
-                    }
-                    .padding(18)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(.secondarySystemGroupedBackground),
-                                in: RoundedRectangle(cornerRadius: TBStyle.cardRadius, style: .continuous))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint("点按重新读取小组件共享数据")
             }
             .padding(16)
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle("关于")
-        .onAppear { refreshDiagnostic() }
     }
 }
 
@@ -3926,13 +3668,6 @@ struct RootView: View {
             }
         }
         .fullScreenCover(isPresented: $showPlayer) { PlayerView(player: player, store: store).tint(.primary) }
-        .onOpenURL { url in
-            // 实时活动/小组件点按 tingbook://player（或 open）跳回：有当前集直接进播放页
-            guard url.scheme == "tingbook" else { return }
-            if player.hasContent {
-                withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { showPlayer = true }
-            }
-        }
         .tint(.primary) // 全局黑白灰，不用系统蓝色
         .animation(.spring(response: 0.5, dampingFraction: 0.85), value: player.hasContent)
         .onAppear {
