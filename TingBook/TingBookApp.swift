@@ -3,6 +3,7 @@ import AVFoundation
 import MediaPlayer
 import UniformTypeIdentifiers
 import PhotosUI
+import ImageIO
 
 @main struct TingBookApp: App { var body: some Scene { WindowGroup { RootView() } } }
 
@@ -79,11 +80,95 @@ func localFileURL(bookId: String, chapterId: Int) -> URL {
     documentsDir().appendingPathComponent("\(bookId)-\(chapterId).m4a")
 }
 
+// MARK: - Cover image cache / downsampling / dominant color
+
+/// 封面图缓存 + 降采样：列表小图只解码小尺寸，避免大图反复解码卡顿
+final class CoverImageLoader {
+    static let shared = CoverImageLoader()
+    private let cache = NSCache<NSString, UIImage>()
+    func cached(_ urlString: String, maxPixel: Int) -> UIImage? {
+        cache.object(forKey: "\(urlString)#\(maxPixel)" as NSString)
+    }
+    func image(_ urlString: String, maxPixel: Int) async -> UIImage? {
+        if let hit = cached(urlString, maxPixel: maxPixel) { return hit }
+        guard let url = URL(string: urlString), !urlString.isEmpty,
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let img = Self.downsample(data, maxPixel: maxPixel) else { return nil }
+        cache.setObject(img, forKey: "\(urlString)#\(maxPixel)" as NSString)
+        return img
+    }
+    static func downsample(_ data: Data, maxPixel: Int) -> UIImage? {
+        let opts = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let src = CGImageSourceCreateWithData(data as CFData, opts) else { return UIImage(data: data) }
+        let thumbOpts = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                         kCGImageSourceShouldCacheImmediately: true,
+                         kCGImageSourceCreateThumbnailWithTransform: true,
+                         kCGImageSourceThumbnailMaxPixelSize: maxPixel] as CFDictionary
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts) else { return UIImage(data: data) }
+        return UIImage(cgImage: cg)
+    }
+}
+
+struct CoverImage: View {
+    let url: String
+    var maxPixel: Int = 200
+    @State var image: UIImage?
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
+                Color.gray.opacity(0.3)
+            }
+        }
+        .task(id: "\(url)#\(maxPixel)") {
+            if let hit = CoverImageLoader.shared.cached(url, maxPixel: maxPixel) { image = hit; return }
+            image = await CoverImageLoader.shared.image(url, maxPixel: maxPixel)
+        }
+    }
+}
+
+struct CoverRGB: Equatable { var r: Double; var g: Double; var b: Double }
+
+/// 从封面提取主色：缩到 48x48 后按颜色分桶，饱和度加权选最突出的一桶
+func extractDominantColor(from image: UIImage) -> CoverRGB? {
+    let size = CGSize(width: 48, height: 48)
+    let renderer = UIGraphicsImageRenderer(size: size)
+    let small = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
+    guard let cg = small.cgImage,
+          let data = cg.dataProvider?.data,
+          let bytes = CFDataGetBytePtr(data) else { return nil }
+    let bpp = cg.bitsPerPixel / 8
+    guard bpp >= 3 else { return nil }
+    let total = cg.width * cg.height
+    var buckets: [Int: (count: Int, r: Int, g: Int, b: Int, sat: Int)] = [:]
+    for i in 0..<total {
+        let o = i * bpp
+        let r = Int(bytes[o]), g = Int(bytes[o + 1]), b = Int(bytes[o + 2])
+        if bpp >= 4 && bytes[o + 3] < 128 { continue }
+        let mx = max(r, g, b), mn = min(r, g, b)
+        if mx < 24 || mn > 235 { continue } // 跳过近黑/近白
+        let key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
+        var e = buckets[key] ?? (0, 0, 0, 0, 0)
+        e.count += 1; e.r += r; e.g += g; e.b += b; e.sat += (mx - mn)
+        buckets[key] = e
+    }
+    guard let best = buckets.values.max(by: {
+        Double($0.count) * (0.4 + Double($0.sat) / Double(max($0.count, 1)) / 255.0)
+            < Double($1.count) * (0.4 + Double($1.sat) / Double(max($1.count, 1)) / 255.0)
+    }) else { return nil }
+    let n = Double(best.count)
+    var rgb = CoverRGB(r: Double(best.r) / n / 255, g: Double(best.g) / n / 255, b: Double(best.b) / n / 255)
+    // 压暗到适合做背景：最亮通道不超过 0.55
+    let mx = max(rgb.r, rgb.g, rgb.b)
+    if mx > 0.55 { let s = 0.55 / mx; rgb.r *= s; rgb.g *= s; rgb.b *= s }
+    return rgb
+}
+
 // MARK: - Store
 
 final class Store: ObservableObject {
     @Published var shelf: [Book] = [] { didSet { save(shelf, "shelf") } }
-    @Published var favs: [Book] = [] { didSet { save(favs, "favs") } }
     @Published var history: [HistoryItem] = [] { didSet { save(history, "history") } }
     @Published var sourceName: String = UserDefaults.standard.string(forKey: "sourceName") ?? "未导入源" {
         didSet { UserDefaults.standard.set(sourceName, forKey: "sourceName") }
@@ -105,8 +190,16 @@ final class Store: ObservableObject {
 
     init() {
         shelf = load("shelf")
-        favs = load("favs")
         history = load("history")
+        // 启动时按最近播放时间给书架排序，没听过的保持原顺序排后面
+        let lastDate = Dictionary(history.map { ($0.book.id, $0.date) }, uniquingKeysWith: { a, _ in a })
+        shelf = shelf.enumerated().sorted { a, b in
+            let da = lastDate[a.element.id], db = lastDate[b.element.id]
+            if let da, let db { return da > db }
+            if da != nil { return true }
+            if db != nil { return false }
+            return a.offset < b.offset
+        }.map { $0.element }
         searchHistory = load("searchHistory")
         listened = Set(load("listened") as [String])
         if let d = UserDefaults.standard.data(forKey: "knownCount"),
@@ -133,13 +226,16 @@ final class Store: ObservableObject {
     func toggleShelf(_ b: Book) {
         if let i = shelf.firstIndex(where: { $0.id == b.id }) { shelf.remove(at: i) } else { shelf.insert(b, at: 0) }
     }
-    func toggleFav(_ b: Book) {
-        if let i = favs.firstIndex(where: { $0.id == b.id }) { favs.remove(at: i) } else { favs.insert(b, at: 0) }
-    }
     func record(_ b: Book, _ ch: Chapter) {
         history.removeAll { $0.book.id == b.id }
         history.insert(HistoryItem(book: b, chapterId: ch.id, chapterTitle: ch.title, date: Date()), at: 0)
         listened.insert("\(b.id)-\(ch.id)")
+        // 书架排序：最近听的排前面（播放时把这本书挪到书架顶部）
+        if let i = shelf.firstIndex(where: { $0.id == b.id }), i > 0 {
+            var book = shelf.remove(at: i)
+            if b.count > book.count { book.count = b.count }
+            shelf.insert(book, at: 0)
+        }
     }
     func lastChapter(_ b: Book) -> HistoryItem? { history.first { $0.book.id == b.id } }
     func addSearch(_ kw: String) {
@@ -189,6 +285,7 @@ final class Player: ObservableObject {
     var currentChapterId = 0
     var resumePosition: Double = 0
     var tickCount = 0
+    var artworkBookId = ""
     weak var store: Store?
 
     var hasContent: Bool { book != nil && !title.isEmpty }
@@ -281,13 +378,22 @@ final class Player: ObservableObject {
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self, let av = self.av else { return }
-            self.current = av.currentTime().seconds
+            // 进度节流：0.5 秒一跳，数值没变就不发布，避免全页重绘
+            let t = av.currentTime().seconds
+            if t.isFinite && abs(t - self.current) > 0.01 { self.current = t }
             let d = av.currentItem?.duration.seconds ?? 0
-            if d.isFinite && d > 0 { self.duration = d; self.progress = self.current / d }
+            if d.isFinite && d > 0 {
+                if abs(d - self.duration) > 0.01 { self.duration = d }
+                let p = self.current / d
+                if abs(p - self.progress) > 0.0005 { self.progress = p }
+            }
             if self.playing {
-                self.store?.addListeningTime(0.5)
                 self.tickCount += 1
-                if self.tickCount % 10 == 0 { self.saveResume(); self.updateNowPlaying() }
+                // 听书统计攒 5 秒再写一次，不每跳都触发 Store 全量刷新
+                if self.tickCount % 10 == 0 {
+                    self.store?.addListeningTime(5)
+                    self.saveResume(); self.updateNowPlaying()
+                }
             }
         }
     }
@@ -382,15 +488,22 @@ final class Player: ObservableObject {
         if dur > 0 { info[MPMediaItemPropertyPlaybackDuration] = dur; if duration == 0 { duration = dur } }
         if let t = av?.currentTime().seconds, t.isFinite { info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = t }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        if let url = URL(string: book.cover), !book.cover.isEmpty {
-            URLSession.shared.dataTask(with: url) { data, _, _ in
-                guard let data, let img = UIImage(data: data) else { return }
-                DispatchQueue.main.async {
+        // 锁屏封面只在换书时下载一次（走降采样缓存），不每 5 秒重复拉
+        if artworkBookId != book.id, !book.cover.isEmpty {
+            artworkBookId = book.id
+            let cover = book.cover
+            Task {
+                guard let img = await CoverImageLoader.shared.image(cover, maxPixel: 600) else { return }
+                await MainActor.run {
                     var i = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
                     i[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
                     MPNowPlayingInfoCenter.default().nowPlayingInfo = i
                 }
-            }.resume()
+            }
+        } else if let img = CoverImageLoader.shared.cached(book.cover, maxPixel: 600) {
+            var i = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+            i[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = i
         }
         let c = MPRemoteCommandCenter.shared()
         c.playCommand.isEnabled = true
@@ -552,18 +665,85 @@ struct SourceManageView: View {
 
 // MARK: - Shared views
 
+/// 全局视觉常量：三页卡片圆角/间距/副文字统一
+enum TBStyle {
+    static let cardRadius: CGFloat = 20
+    static let coverRadius: CGFloat = 10
+    static let pageSpacing: CGFloat = 16
+    static let accent = Color.purple
+}
+
 struct BookRow: View {
     let b: Book
     var body: some View {
-        HStack(spacing: 12) {
-            AsyncImage(url: URL(string: b.cover)) { $0.resizable().scaledToFill() } placeholder: { Color.gray.opacity(0.3) }
-                .frame(width: 48, height: 64).clipShape(RoundedRectangle(cornerRadius: 6))
-            VStack(alignment: .leading, spacing: 4) {
-                Text(b.title).lineLimit(2)
-                if !b.author.isEmpty { Text(b.author).font(.caption).foregroundStyle(.secondary) }
-                if b.count > 0 { Text("共 \(b.count) 集").font(.caption).foregroundStyle(.secondary) }
+        HStack(alignment: .center, spacing: 14) {
+            CoverImage(url: b.cover, maxPixel: 160)
+                .frame(width: 54, height: 72)
+                .clipShape(RoundedRectangle(cornerRadius: TBStyle.coverRadius, style: .continuous))
+                .shadow(color: Color.black.opacity(0.14), radius: 6, y: 3)
+            VStack(alignment: .leading, spacing: 5) {
+                // 固定两行高度，书名长短不同卡片也对齐
+                Text(b.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2).truncationMode(.tail)
+                    .frame(minHeight: 40, alignment: .topLeading)
+                HStack(spacing: 8) {
+                    if !b.author.isEmpty {
+                        Text(b.author).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if b.count > 0 {
+                        Text("共 \(b.count) 集")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(TBStyle.accent)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(TBStyle.accent.opacity(0.12), in: Capsule())
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 6)
+    }
+}
+
+/// 加载骨架屏：静态灰块占位（无无限动画，省电不卡），加载完淡入真实内容
+struct SkeletonBookList: View {
+    var body: some View {
+        VStack(spacing: 18) {
+            ForEach(0..<6, id: \.self) { _ in
+                HStack(spacing: 14) {
+                    RoundedRectangle(cornerRadius: TBStyle.coverRadius)
+                        .fill(Color.primary.opacity(0.08)).frame(width: 54, height: 72)
+                    VStack(alignment: .leading, spacing: 9) {
+                        RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.10)).frame(height: 14)
+                        RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.07)).frame(width: 130, height: 14)
+                        RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.07)).frame(width: 84, height: 11)
+                    }
+                    Spacer()
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 6)
+        .transition(.opacity)
+    }
+}
+
+struct SkeletonChapterList: View {
+    var body: some View {
+        VStack(spacing: 16) {
+            ForEach(0..<8, id: \.self) { _ in
+                HStack(spacing: 12) {
+                    RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.08)).frame(width: 36, height: 13)
+                    RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.10)).frame(height: 13)
+                    Spacer()
+                    RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.07)).frame(width: 34, height: 11)
+                }
             }
         }
+        .padding(.vertical, 10)
+        .transition(.opacity)
     }
 }
 
@@ -579,6 +759,28 @@ struct VolumeView: UIViewRepresentable {
 
 // MARK: - Recommend
 
+// 三个主页面统一大标题：相同字号、相同顶部间距，避免导航栏大标题与自绘标题高低不一致
+struct PageTitle: View {
+    let title: String
+    var body: some View {
+        HStack {
+            Text(title).font(.system(size: 34, weight: .bold))
+            Spacer()
+        }
+        .padding(.top, 8)
+    }
+}
+
+/// 按下缩放反馈（搜索按钮等小按钮用）
+struct PressScaleButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.93 : 1)
+            .opacity(configuration.isPressed ? 0.9 : 1)
+            .animation(.spring(response: 0.28, dampingFraction: 0.75), value: configuration.isPressed)
+    }
+}
+
 struct RecommendView: View {
     @ObservedObject var player: Player
     @ObservedObject var store: Store
@@ -587,7 +789,10 @@ struct RecommendView: View {
     @State var msg = ""
     @State var selectedCategory = "有声小说"
     @State var loading = false
+    @State var suggestions: [String] = []
+    @State var suggestTask: Task<Void, Never>?
     @FocusState var searchFocused: Bool
+    let hotWords = ["三体", "盗墓笔记", "鬼吹灯", "凡人修仙传", "斗破苍穹", "庆余年", "雪中悍刀行", "诡秘之主"]
     let categories: [(String, String)] = [
         ("有声小说", "/listening-api/category?page=1&category=2"),
         ("评书", "/listening-api/category?page=1&category=1"),
@@ -603,21 +808,106 @@ struct RecommendView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                HStack {
-                    TextField("搜书名", text: $keyword)
-                        .textFieldStyle(.roundedBorder)
-                        .focused($searchFocused)
-                        .submitLabel(.search)
-                        .onSubmit { searchFocused = false; dismissKeyboard(); Task { await search() } }
-                    Button("搜索") { searchFocused = false; dismissKeyboard(); Task { await search() } }
+                PageTitle(title: "推荐")
+                HStack(spacing: 10) {
+                    // 胶囊毛玻璃搜索框：聚焦时描边/阴影轻微变化
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(searchFocused ? Color.purple : Color.secondary)
+                        TextField("搜书名", text: $keyword)
+                            .font(.system(size: 16))
+                            .tint(.purple)
+                            .focused($searchFocused)
+                            .submitLabel(.search)
+                            .onSubmit { searchFocused = false; dismissKeyboard(); Task { await search() } }
+                        if !keyword.isEmpty {
+                            Button { keyword = ""; suggestions = [] } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .transition(.scale.combined(with: .opacity))
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 44)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(
+                        Capsule().stroke(
+                            searchFocused ? Color.purple.opacity(0.55) : Color.primary.opacity(0.08),
+                            lineWidth: searchFocused ? 1.2 : 0.7
+                        )
+                    )
+                    .shadow(color: searchFocused ? Color.purple.opacity(0.18) : Color.black.opacity(0.04),
+                            radius: searchFocused ? 10 : 4, y: 2)
+                    .animation(.spring(response: 0.35, dampingFraction: 0.85), value: searchFocused)
+                    .animation(.spring(response: 0.3, dampingFraction: 0.85), value: keyword.isEmpty)
+                    // 胶囊渐变搜索按钮：与搜索框等高，空关键词时弱化（仍可点，原逻辑不变）
+                    Button {
+                        suggestions = []; searchFocused = false; dismissKeyboard()
+                        Task { await search() }
+                    } label: {
+                        Text("搜索")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .padding(.horizontal, 20)
+                            .frame(height: 44)
+                            .background(
+                                LinearGradient(colors: [.purple, .indigo],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                                in: Capsule()
+                            )
+                            .shadow(color: Color.purple.opacity(0.3), radius: 8, y: 3)
+                    }
+                    .buttonStyle(PressScaleButtonStyle())
+                    .opacity(keyword.trimmingCharacters(in: .whitespaces).isEmpty ? 0.55 : 1)
+                    .animation(.spring(response: 0.3, dampingFraction: 0.85), value: keyword.isEmpty)
+                }
+                // 搜索联想下拉：本地历史 + 推荐书名 + 热门词匹配（听友FM 无联想接口）
+                if searchFocused && !suggestions.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(suggestions, id: \.self) { s in
+                            Button {
+                                keyword = s; suggestions = []
+                                searchFocused = false; dismissKeyboard()
+                                Task { await search() }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: store.searchHistory.contains(s) ? "clock" : "magnifyingglass")
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(store.searchHistory.contains(s) ? Color.secondary : Color.purple)
+                                        .frame(width: 18)
+                                    Text(s).font(.system(size: 15)).lineLimit(1)
+                                    Spacer()
+                                }
+                                .padding(.vertical, 11).padding(.horizontal, 14)
+                                .contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                            if s != suggestions.last { Divider().opacity(0.5).padding(.leading, 42) }
+                        }
+                    }
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(Color.primary.opacity(0.06), lineWidth: 0.7)
+                    )
+                    .shadow(color: Color.black.opacity(0.08), radius: 14, y: 6)
+                    .transition(.opacity.combined(with: .move(edge: .top))
+                        .combined(with: .scale(scale: 0.98, anchor: .top)))
                 }
                 if !store.searchHistory.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             Image(systemName: "clock").font(.caption).foregroundStyle(.secondary)
                             ForEach(store.searchHistory, id: \.self) { kw in
-                                Button(kw) { keyword = kw; searchFocused = false; dismissKeyboard(); Task { await search() } }
-                                    .font(.caption).buttonStyle(.bordered)
+                                Button { keyword = kw; searchFocused = false; dismissKeyboard(); Task { await search() } } label: {
+                                    Text(kw).font(.caption).foregroundStyle(.primary).lineLimit(1)
+                                        .padding(.horizontal, 11).padding(.vertical, 6)
+                                        .background(Color(.secondarySystemFill), in: Capsule())
+                                }.buttonStyle(PressScaleButtonStyle())
                             }
                         }
                     }
@@ -625,27 +915,73 @@ struct RecommendView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(categories, id: \.0) { cat in
-                            Button(cat.0) {
+                            Button {
                                 searchFocused = false; dismissKeyboard()
-                                selectedCategory = cat.0
+                                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { selectedCategory = cat.0 }
                                 Task { await loadCategory(cat.1) }
+                            } label: {
+                                Text(cat.0)
+                                    .font(.subheadline.weight(selectedCategory == cat.0 ? .semibold : .regular))
+                                    .foregroundStyle(selectedCategory == cat.0 ? Color.white : Color.primary)
+                                    .padding(.horizontal, 15).padding(.vertical, 8)
+                                    .background {
+                                        if selectedCategory == cat.0 {
+                                            Capsule().fill(LinearGradient(colors: [.purple, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing))
+                                                .shadow(color: Color.purple.opacity(0.28), radius: 7, y: 3)
+                                        } else {
+                                            Capsule().fill(Color(.secondarySystemFill))
+                                        }
+                                    }
+                                    .overlay(Capsule().stroke(Color.primary.opacity(selectedCategory == cat.0 ? 0 : 0.06), lineWidth: 0.7))
                             }
-                            .buttonStyle(.bordered)
-                            .tint(selectedCategory == cat.0 ? .accentColor : .gray)
+                            .buttonStyle(PressScaleButtonStyle())
                         }
                     }
                 }
                 if !msg.isEmpty { Text(msg).font(.caption).foregroundStyle(.secondary) }
-                if loading { ProgressView() }
-                List(books) { b in NavigationLink(value: b) { BookRow(b: b) } }
-                    .listStyle(.plain)
-                    .scrollDismissesKeyboard(.interactively)
+                if loading && books.isEmpty {
+                    SkeletonBookList()
+                } else {
+                    List(books) { b in NavigationLink(value: b) { BookRow(b: b) } }
+                        .listStyle(.plain)
+                        .transition(.opacity)
+                        .animation(.spring(response: 0.45, dampingFraction: 0.85), value: books.map { $0.id })
+                        .scrollDismissesKeyboard(.interactively)
+                }
             }
-            .padding()
-            .navigationTitle("推荐")
+            .padding(.horizontal, 16)
+            .padding(.bottom, 16)
+            .animation(.spring(response: 0.4, dampingFraction: 0.88), value: suggestions)
+            .animation(.easeInOut(duration: 0.3), value: loading)
+            .navigationBarHidden(true)
             .navigationDestination(for: Book.self) { b in ChapterView(book: b, player: player, store: store) }
             .task { if books.isEmpty { await loadCategory(categories[0].1) } }
+            .onChange(of: keyword) { _, newValue in
+                // 防抖 300ms 再算联想，避免每敲一个字都刷新
+                suggestTask?.cancel()
+                let kw = newValue.trimmingCharacters(in: .whitespaces)
+                if kw.isEmpty { suggestions = []; return }
+                suggestTask = Task {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    if Task.isCancelled { return }
+                    await MainActor.run { suggestions = computeSuggestions(kw) }
+                }
+            }
         }
+    }
+    func computeSuggestions(_ kw: String) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        // 优先搜索历史，其次当前推荐书名，最后热门词；都按包含匹配
+        let pool = store.searchHistory + books.map { $0.title } + hotWords
+        for s in pool {
+            if s == kw || seen.contains(s) { continue }
+            if s.localizedCaseInsensitiveContains(kw) {
+                seen.insert(s); out.append(s)
+                if out.count >= 8 { break }
+            }
+        }
+        return out
     }
     func loadCategory(_ path: String) async {
         loading = true
@@ -691,6 +1027,7 @@ struct ChapterPickerView: View {
     @ObservedObject var player: Player
     @ObservedObject var store: Store
     var onPlay: (Int) -> Void
+    var isLoading: Bool = true
     @State var rangeStart = 0
     @State var reversed = false
     @State var jump = ""
@@ -733,7 +1070,12 @@ struct ChapterPickerView: View {
                 }
             }
             if chapters.isEmpty {
-                ProgressView("加载选集…").frame(maxWidth: .infinity).padding(.vertical, 24)
+                if isLoading {
+                    SkeletonChapterList()
+                } else {
+                    Text("暂无选集").font(.subheadline).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity).padding(.vertical, 24)
+                }
             } else {
                 LazyVStack(spacing: 0) {
                     ForEach(shown) { ch in
@@ -744,14 +1086,17 @@ struct ChapterPickerView: View {
                             if let i = chapters.firstIndex(of: ch) { onPlay(i) }
                         } label: {
                             HStack(spacing: 12) {
+                                Capsule()
+                                    .fill(isCurrent ? TBStyle.accent : Color.clear)
+                                    .frame(width: 3, height: 22)
                                 Text("\(ch.id)")
                                     .font(.subheadline.monospacedDigit())
                                     .frame(minWidth: 44, alignment: .trailing)
-                                    .foregroundStyle(isCurrent ? Color.accentColor : .secondary)
+                                    .foregroundStyle(isCurrent ? TBStyle.accent : .secondary)
                                 Text(ch.title.isEmpty ? "第 \(ch.id) 集" : ch.title)
-                                    .font(.subheadline)
+                                    .font(.subheadline.weight(isCurrent ? .semibold : .regular))
                                     .lineLimit(1).truncationMode(.tail)
-                                    .foregroundStyle(isCurrent ? Color.accentColor
+                                    .foregroundStyle(isCurrent ? TBStyle.accent
                                                      : (isListened ? Color.secondary : Color.primary))
                                 Spacer(minLength: 8)
                                 if ch.duration > 0 {
@@ -760,18 +1105,20 @@ struct ChapterPickerView: View {
                                 }
                                 if isCurrent {
                                     Image(systemName: player.playing ? "waveform" : "pause.fill")
-                                        .font(.caption).foregroundStyle(Color.accentColor)
+                                        .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                                        .frame(width: 24, height: 24)
+                                        .background(TBStyle.accent, in: Circle())
                                 } else if isListened {
                                     Image(systemName: "checkmark")
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                             .padding(.vertical, 11).padding(.horizontal, 10)
-                            .background(isCurrent ? Color.accentColor.opacity(0.14) : Color.clear)
+                            .background(isCurrent ? TBStyle.accent.opacity(0.16) : Color.clear)
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                             .contentShape(Rectangle())
                         }.buttonStyle(.plain)
-                        Divider().padding(.leading, 66)
+                        Divider().padding(.leading, 76)
                     }
                 }
             }
@@ -804,30 +1151,43 @@ struct ChapterView: View {
     @ObservedObject var player: Player
     @ObservedObject var store: Store
     @State var chapters: [Chapter] = []
+    @State var loadingChapters = true
     @State var showPlayer = false
+    @State var appeared = false
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 14) {
-                    AsyncImage(url: URL(string: book.cover)) { $0.resizable().scaledToFill() } placeholder: { Color.gray.opacity(0.3) }
-                        .frame(width: 84, height: 112).clipShape(RoundedRectangle(cornerRadius: 10))
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(book.title).font(.headline).lineLimit(3)
-                        if !book.author.isEmpty { Text(book.author).font(.caption).foregroundStyle(.secondary) }
-                        Text("共 \(chapters.count) 集").font(.caption).foregroundStyle(.secondary)
-                        HStack {
+                HStack(alignment: .center, spacing: 16) {
+                    CoverImage(url: book.cover, maxPixel: 280)
+                        .frame(width: 88, height: 118)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .shadow(color: Color.black.opacity(0.18), radius: 10, y: 5)
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text(book.title).font(.title3.weight(.semibold)).lineLimit(3).truncationMode(.tail)
+                        if !book.author.isEmpty {
+                            Text(book.author).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Text(chapters.isEmpty ? "加载选集中…" : "共 \(chapters.count) 集")
+                            .font(.caption2.weight(.medium)).foregroundStyle(TBStyle.accent)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(TBStyle.accent.opacity(0.12), in: Capsule())
+                        HStack(spacing: 10) {
                             Button(store.shelf.contains(where: { $0.id == book.id }) ? "已在书架" : "加入书架") {
                                 store.toggleShelf(book)
-                            }.buttonStyle(.bordered)
-                            Button { store.toggleFav(book) } label: {
-                                Image(systemName: store.favs.contains(where: { $0.id == book.id }) ? "star.fill" : "star")
-                            }.buttonStyle(.bordered)
+                            }
+                            .buttonStyle(.borderedProminent).tint(TBStyle.accent)
                             ShareLink(item: "\(book.title) https://tingyoufm.com") {
                                 Image(systemName: "square.and.arrow.up")
-                            }.buttonStyle(.bordered)
+                            }.buttonStyle(.bordered).tint(TBStyle.accent)
                         }
+                        .padding(.top, 2)
                     }
+                    Spacer(minLength: 0)
                 }
+                .padding(16)
+                .background(Color(.secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: TBStyle.cardRadius, style: .continuous))
+                .shadow(color: Color.black.opacity(0.06), radius: 10, y: 4)
                 if let last = store.lastChapter(book),
                    let idx = chapters.firstIndex(where: { $0.id == last.chapterId }) {
                     Button { play(idx) } label: {
@@ -835,10 +1195,13 @@ struct ChapterView: View {
                             .lineLimit(1).frame(maxWidth: .infinity)
                     }.buttonStyle(.borderedProminent)
                 }
-                ChapterPickerView(book: book, chapters: chapters, player: player, store: store) { play($0) }
+                ChapterPickerView(book: book, chapters: chapters, player: player, store: store, onPlay: { play($0) }, isLoading: loadingChapters)
             }.padding()
+            .opacity(appeared ? 1 : 0)
+            .offset(y: appeared ? 0 : 16)
         }
         .scrollDismissesKeyboard(.interactively)
+        .onAppear { withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { appeared = true } }
         .navigationTitle("选集")
         .navigationBarTitleDisplayMode(.inline)
         .fullScreenCover(isPresented: $showPlayer) { PlayerView(player: player, store: store) }
@@ -847,10 +1210,12 @@ struct ChapterView: View {
     func play(_ i: Int) {
         dismissKeyboard()
         player.play(book: book, chapters: chapters, index: i)
-        showPlayer = true
+        withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { showPlayer = true }
     }
     func load() async {
+        loadingChapters = true
         chapters = await fetchChapters(book.id)
+        loadingChapters = false
         store.updateKnown(bookId: book.id, count: chapters.count)
     }
 }
@@ -862,32 +1227,64 @@ struct ShelfView: View {
     @ObservedObject var store: Store
     var body: some View {
         NavigationStack {
+            VStack(spacing: 12) {
+            PageTitle(title: "书架").padding(.horizontal, 16)
             List {
                 ForEach(store.shelf) { b in
                     NavigationLink(value: b) {
-                        HStack(spacing: 8) {
-                            BookRow(b: b)
-                            Spacer()
-                            VStack(alignment: .trailing, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .top, spacing: 8) {
+                                BookRow(b: b)
                                 if let known = store.knownCount[b.id], known > 0, b.count > known {
-                                    Circle().fill(Color.red).frame(width: 9, height: 9)
-                                }
-                                if let last = store.lastChapter(b) {
-                                    Text("听到第 \(last.chapterId) 集")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                } else if b.count > 0 {
-                                    Text("共 \(b.count) 集").font(.caption).foregroundStyle(.secondary)
+                                    Circle().fill(Color.red).frame(width: 9, height: 9).padding(.top, 8)
                                 }
                             }
+                            if let last = store.lastChapter(b) {
+                                let total = max(b.count, store.knownCount[b.id] ?? 0)
+                                HStack(spacing: 10) {
+                                    Text("听到第 \(last.chapterId) 集")
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    if total > 0 {
+                                        // 真实进度：已听集数 / 总集数；没总集数就不画假进度
+                                        GeometryReader { geo in
+                                            ZStack(alignment: .leading) {
+                                                Capsule().fill(Color.primary.opacity(0.10))
+                                                Capsule().fill(TBStyle.accent)
+                                                    .frame(width: geo.size.width * min(1, Double(last.chapterId) / Double(total)))
+                                            }
+                                        }
+                                        .frame(height: 4)
+                                        Text("\(Int(min(1, Double(last.chapterId) / Double(total)) * 100))%")
+                                            .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(.leading, 68)
+                            }
                         }
+                        .padding(.vertical, 4)
                     }
                 }
                 .onDelete { offsets in store.shelf.remove(atOffsets: offsets) }
             }
-            .navigationTitle("书架")
+            .animation(.spring(response: 0.5, dampingFraction: 0.85), value: store.shelf.map { $0.id })
+            }
+            .navigationBarHidden(true)
             .navigationDestination(for: Book.self) { b in ChapterView(book: b, player: player, store: store) }
             .overlay {
-                if store.shelf.isEmpty { Text("书架空空的，去推荐页添加吧").foregroundStyle(.secondary) }
+                if store.shelf.isEmpty {
+                    VStack(spacing: 14) {
+                        ZStack {
+                            Circle().fill(TBStyle.accent.opacity(0.12)).frame(width: 84, height: 84)
+                            Image(systemName: "books.vertical")
+                                .font(.system(size: 34)).foregroundStyle(TBStyle.accent)
+                        }
+                        Text("书架还是空的").font(.headline)
+                        Text("去推荐页找一本喜欢的，加入书架慢慢听")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(.horizontal, 40)
+                }
             }
         }
     }
@@ -921,8 +1318,8 @@ struct MineView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Text("我的").font(.system(size: 34, weight: .bold)).padding(.top, 8)
+                VStack(alignment: .leading, spacing: TBStyle.pageSpacing) {
+                    PageTitle(title: "我的")
                     // 顶部资料卡
                     HStack(spacing: 16) {
                         PhotosPicker(selection: $avatarItem, matching: .images) {
@@ -946,27 +1343,19 @@ struct MineView: View {
                         Spacer()
                     }
                     .padding(18)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24))
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: TBStyle.cardRadius, style: .continuous))
 
                     Text("我的听书").font(.subheadline).foregroundStyle(.secondary).padding(.leading, 6)
                     VStack(spacing: 0) {
-                        NavigationLink { BookList(title: "我喜欢的", books: store.favs, player: player, store: store) } label: {
-                            row("heart.fill", "我喜欢的", "\(store.favs.count) 本", color: .red)
-                        }
-                        Divider().padding(.leading, 60)
                         NavigationLink { HistoryList(player: player, store: store) } label: {
                             row("clock.fill", "最近播放", store.history.isEmpty ? "" : "\(store.history.count) 本")
-                        }
-                        Divider().padding(.leading, 60)
-                        NavigationLink { BookList(title: "我的收藏", books: store.favs, player: player, store: store) } label: {
-                            row("star.fill", "我的收藏", store.favs.isEmpty ? "" : "\(store.favs.count) 本")
                         }
                         Divider().padding(.leading, 60)
                         NavigationLink { DownloadsView() } label: {
                             row("arrow.down.circle.fill", "我的下载", downloadCount > 0 ? "\(downloadCount) 集" : "")
                         }
                     }
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24))
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: TBStyle.cardRadius, style: .continuous))
 
                     VStack(spacing: 0) {
                         NavigationLink { SourceManageView(store: store) } label: {
@@ -977,7 +1366,7 @@ struct MineView: View {
                             List {
                                 Label("今日 \(fmtDuration(store.todaySeconds))", systemImage: "calendar")
                                 Label("总时长 \(fmtDuration(store.totalSeconds))", systemImage: "chart.bar")
-                                Label("书架 \(store.shelf.count) 本 · 收藏 \(store.favs.count) 本", systemImage: "books.vertical")
+                                Label("书架 \(store.shelf.count) 本", systemImage: "books.vertical")
                             }.navigationTitle("听书统计")
                         } label: { row("chart.bar.fill", "听书统计", fmtDuration(store.totalSeconds)) }
                         Divider().padding(.leading, 60)
@@ -993,7 +1382,7 @@ struct MineView: View {
                                 .padding().navigationTitle("关于")
                         } label: { row("info.circle.fill", "关于") }
                     }
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24))
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: TBStyle.cardRadius, style: .continuous))
                     Spacer(minLength: 90)
                 }
                 .padding(.horizontal, 16)
@@ -1078,9 +1467,14 @@ struct DownloadsView: View {
 struct MiniPlayerBar: View {
     @ObservedObject var player: Player
     var onTap: () -> Void
+    var fraction: Double {
+        if player.duration > 0 { return min(max(player.current / player.duration, 0), 1) }
+        return min(max(player.progress, 0), 1)
+    }
     var body: some View {
+        VStack(spacing: 7) {
         HStack(spacing: 12) {
-            AsyncImage(url: URL(string: player.book?.cover ?? "")) { $0.resizable().scaledToFill() } placeholder: { Color.gray.opacity(0.3) }
+            CoverImage(url: player.book?.cover ?? "", maxPixel: 120)
                 .frame(width: 40, height: 40).clipShape(RoundedRectangle(cornerRadius: 8))
             VStack(alignment: .leading, spacing: 2) {
                 Text(player.title).font(.subheadline).lineLimit(1)
@@ -1093,8 +1487,22 @@ struct MiniPlayerBar: View {
             }
             Button { player.next() } label: { Image(systemName: "forward.fill") }
         }
+        // 底部细进度线：复用 player 节流后的 current/duration，不额外刷新
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.12))
+                Capsule().fill(TBStyle.accent)
+                    .frame(width: geo.size.width * fraction)
+            }
+        }
+        .frame(height: 3)
+        .padding(.horizontal, 6)
+        .allowsHitTesting(false)
+        .animation(.linear(duration: 0.5), value: fraction)
+        }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.top, 10)
+        .padding(.bottom, 9)
         .background(.ultraThinMaterial, in: Capsule())
         .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 1))
         .shadow(color: Color.black.opacity(0.18), radius: 12, y: 4)
@@ -1110,22 +1518,26 @@ struct RootView: View {
     @StateObject var player = Player()
     @StateObject var store = Store()
     @State var showPlayer = false
+    @State var selectedTab = 0
     var body: some View {
         ZStack(alignment: .bottom) {
-            TabView {
+            TabView(selection: $selectedTab) {
                 RecommendView(player: player, store: store)
-                    .tabItem { Label("推荐", systemImage: "sparkles") }
+                    .tabItem { Label("推荐", systemImage: "sparkles") }.tag(0)
                 ShelfView(player: player, store: store)
-                    .tabItem { Label("书架", systemImage: "books.vertical") }
+                    .tabItem { Label("书架", systemImage: "books.vertical") }.tag(1)
                 MineView(player: player, store: store)
-                    .tabItem { Label("我的", systemImage: "person.circle.fill") }
+                    .tabItem { Label("我的", systemImage: "person.circle.fill") }.tag(2)
             }
+            .animation(.spring(response: 0.45, dampingFraction: 0.85), value: selectedTab)
             if player.hasContent {
-                MiniPlayerBar(player: player) { showPlayer = true }
+                MiniPlayerBar(player: player) { withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { showPlayer = true } }
                     .padding(.bottom, 74)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .fullScreenCover(isPresented: $showPlayer) { PlayerView(player: player, store: store) }
+        .animation(.spring(response: 0.5, dampingFraction: 0.85), value: player.hasContent)
         .onAppear {
             player.store = store
             player.restoreFromStore()
@@ -1144,6 +1556,9 @@ struct PlayerView: View {
     @State var showChapters = false
     @State var sheetChapters: [Chapter] = []
     @State var dragOffset: CGFloat = 0
+    @State var coverRGB = CoverRGB(r: 0.23, g: 0.16, b: 0.24)
+    @State var appeared = false
+    @State var sheetAppeared = false
     func fmt(_ t: Double) -> String {
         let s = Int(max(0, t))
         return String(format: "%d:%02d", s / 60, s % 60)
@@ -1165,23 +1580,14 @@ struct PlayerView: View {
     }
     var body: some View {
         ZStack {
-            // 封面模糊取色背景 + 深色遮罩
-            GeometryReader { geo in
-                AsyncImage(url: URL(string: player.book?.cover ?? "")) { img in
-                    img.resizable().scaledToFill()
-                } placeholder: {
-                    LinearGradient(colors: [Color(red: 0.23, green: 0.16, blue: 0.24),
-                                            Color(red: 0.10, green: 0.07, blue: 0.11)],
-                                   startPoint: .top, endPoint: .bottom)
-                }
-                .frame(width: geo.size.width, height: geo.size.height)
-                .clipped()
-                .blur(radius: 60)
-                .scaleEffect(1.35)
-            }
-            .ignoresSafeArea()
-            Color.black.opacity(0.55).ignoresSafeArea()
-            LinearGradient(colors: [.black.opacity(0.25), .clear, .black.opacity(0.45)],
+            // 封面主色渐变背景（取色一次缓存，不再全屏高斯模糊，省电不卡）
+            LinearGradient(colors: [Color(red: coverRGB.r, green: coverRGB.g, blue: coverRGB.b),
+                                    Color(red: coverRGB.r * 0.45, green: coverRGB.g * 0.45, blue: coverRGB.b * 0.45),
+                                    Color.black],
+                           startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+                .animation(.easeInOut(duration: 0.6), value: coverRGB)
+            LinearGradient(colors: [.black.opacity(0.18), .clear, .black.opacity(0.35)],
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
 
@@ -1190,7 +1596,7 @@ struct PlayerView: View {
                     .padding(.top, 8)
                 Spacer(minLength: 8)
                 if let book = player.book {
-                    AsyncImage(url: URL(string: book.cover)) { $0.resizable().scaledToFill() } placeholder: { Color.gray }
+                    CoverImage(url: book.cover, maxPixel: 700)
                         .frame(width: 292, height: 292)
                         .clipShape(RoundedRectangle(cornerRadius: 16))
                         .shadow(color: .black.opacity(0.5), radius: 28, y: 12)
@@ -1207,10 +1613,6 @@ struct PlayerView: View {
                                 .lineLimit(1).truncationMode(.tail)
                         }
                         Spacer(minLength: 0)
-                        Button { store.toggleFav(book) } label: {
-                            Image(systemName: store.favs.contains(where: { $0.id == book.id }) ? "star.fill" : "star")
-                                .font(.title3).foregroundStyle(.white).frame(width: 40, height: 40)
-                        }
                         Menu {
                             ShareLink(item: "\(book.title) https://tingyoufm.com") {
                                 Label("分享", systemImage: "square.and.arrow.up")
@@ -1221,10 +1623,6 @@ struct PlayerView: View {
                             Button { store.toggleShelf(book) } label: {
                                 Label(store.shelf.contains(where: { $0.id == book.id }) ? "移出书架" : "加入书架",
                                       systemImage: "books.vertical")
-                            }
-                            Button { store.toggleFav(book) } label: {
-                                Label(store.favs.contains(where: { $0.id == book.id }) ? "取消收藏" : "收藏",
-                                      systemImage: "star")
                             }
                         } label: {
                             Image(systemName: "ellipsis")
@@ -1328,7 +1726,7 @@ struct PlayerView: View {
                         Button("60 分钟") { player.setSleep(60) }
                         Button("本集结束") { player.setSleep(-1) }
                     } label: { bottomItem("moon.zzz", sleepLabel) }
-                    Button { showChapters = true } label: { bottomItem("list.bullet", "选集") }
+                    Button { withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { showChapters = true } } label: { bottomItem("list.bullet", "选集") }
                     Button { player.downloadCurrent() } label: {
                         bottomItem(player.downloading ? "arrow.down.circle.fill" : "arrow.down.circle",
                                    player.downloading ? "下载中" : "下载")
@@ -1341,7 +1739,9 @@ struct PlayerView: View {
                 Spacer(minLength: 10)
             }
             .padding(.horizontal, 28)
-            .offset(y: dragOffset)
+            .opacity(appeared ? 1 : 0)
+            .scaleEffect(appeared ? 1 : 0.96)
+            .offset(y: dragOffset + (appeared ? 0 : 30))
         }
         // 下滑关闭（竖直为主才触发，不抢进度条横拖）
         .simultaneousGesture(
@@ -1359,7 +1759,17 @@ struct PlayerView: View {
                     }
                 }
         )
-        .onAppear { dragValue = player.progress }
+        .onAppear {
+            dragValue = player.progress
+            withAnimation(.spring(response: 0.55, dampingFraction: 0.85)) { appeared = true }
+        }
+        .task(id: player.book?.cover ?? "") {
+            // 封面主色取色：用降采样缓存图算一次，换书才重算
+            guard let cover = player.book?.cover, !cover.isEmpty,
+                  let img = await CoverImageLoader.shared.image(cover, maxPixel: 200),
+                  let rgb = extractDominantColor(from: img) else { return }
+            coverRGB = rgb
+        }
         .onChange(of: player.progress) { _, newValue in
             if !dragging { dragValue = newValue }
         }
@@ -1374,9 +1784,13 @@ struct PlayerView: View {
                             player.playChapter(at: i)
                             showChapters = false
                         }.padding()
+                        .opacity(sheetAppeared ? 1 : 0)
+                        .offset(y: sheetAppeared ? 0 : 20)
                     }
                 }
                 .scrollDismissesKeyboard(.interactively)
+                .onAppear { withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { sheetAppeared = true } }
+                .onDisappear { sheetAppeared = false }
                 .navigationTitle("选集")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
