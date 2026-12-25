@@ -21,3 +21,10 @@ targets:
         CFBundleDisplayName: "听书"
         CFBundleName: "听书"
         NSAppTransportSecurity: {NSAllowsArbitraryLoads: true}
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Book Source
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.json, public.plain-text, public.text, public.data]
