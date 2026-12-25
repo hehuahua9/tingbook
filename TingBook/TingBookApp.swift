@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import AVFoundation
+import AVKit
 import MediaPlayer
 import UniformTypeIdentifiers
 import PhotosUI
@@ -44,6 +45,18 @@ func dismissKeyboard() {
 
 // MARK: - API helpers
 
+/// 是否为目前支持的听友FM源。App 不自带源：只有导入并识别为听友FM源后，
+/// 搜索/推荐/章节/播放才生效；未导入或导入其他源一律不请求接口。
+func isSupportedSourceContent(_ content: String) -> Bool {
+    let lower = content.lowercased()
+    return lower.contains("tingyoufm") || lower.contains("tingyou.fm")
+        || lower.contains("listening-api") || content.contains("听友")
+}
+/// 当前已导入源是否已生效（读持久化内容，重启后仍有效）
+func sourceIsActive() -> Bool {
+    isSupportedSourceContent(UserDefaults.standard.string(forKey: "sourceContent") ?? "")
+}
+
 func apiRequest(_ path: String) -> URLRequest {
     var req = URLRequest(url: URL(string: "https://tingyoufm.com" + path)!)
     req.setValue("https://tingyoufm.com/", forHTTPHeaderField: "Referer")
@@ -59,6 +72,7 @@ func parseBooks(_ list: [[String: Any]]) -> [Book] {
     }.filter { !$0.id.isEmpty && !$0.title.isEmpty }
 }
 func fetchChapters(_ bookId: String) async -> [Chapter] {
+    guard sourceIsActive() else { return [] } // 未导入源不请求接口
     let req = apiRequest("/listening-api/chapters/\(bookId)")
     guard let (data, _) = try? await URLSession.shared.data(for: req),
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -66,6 +80,7 @@ func fetchChapters(_ bookId: String) async -> [Chapter] {
     return list.map { Chapter(id: $0["index"] as? Int ?? 0, title: $0["title"] as? String ?? "", duration: ($0["duration"] as? NSNumber)?.doubleValue ?? 0) }
 }
 func fetchPlayURL(bookId: String, chapterId: Int) async -> String? {
+    guard sourceIsActive() else { return nil } // 未导入源不请求接口
     var req = apiRequest("/listening-api/play")
     req.httpMethod = "POST"
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -176,6 +191,12 @@ final class Store: ObservableObject {
     }
     @Published var sourceContent: String = UserDefaults.standard.string(forKey: "sourceContent") ?? "" {
         didSet { UserDefaults.standard.set(sourceContent, forKey: "sourceContent") }
+    }
+    /// 已导入源是否已生效：只有听友FM源才生效，未导入/其他源均为 false
+    var sourceActive: Bool { isSupportedSourceContent(sourceContent) }
+    func clearSource() {
+        sourceName = "未导入源"
+        sourceContent = ""
     }
     @Published var searchHistory: [String] = [] { didSet { save(searchHistory, "searchHistory") } }
     @Published var listened: Set<String> = [] { didSet { save(Array(listened), "listened") } }
@@ -294,7 +315,29 @@ final class Player: ObservableObject {
 
     var hasContent: Bool { book != nil && !title.isEmpty }
 
+    /// 清除源时立即停播并清空当前播放（迷你条随之隐藏，锁屏信息移除）。
+    /// 书架/历史/下载和续播记录保留，重新导入源后可恢复。
+    func stopAndClear() {
+        saveResume()
+        av?.pause()
+        av = nil
+        timer?.invalidate(); timer = nil
+        sleepTimer?.invalidate(); sleepTimer = nil
+        sleepMinutes = 0
+        playing = false
+        book = nil
+        title = ""
+        chapters = []
+        index = 0
+        currentChapterId = 0
+        current = 0; progress = 0; duration = 0
+        downloading = false; downloadMsg = ""
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        MPNowPlayingInfoCenter.default().playbackState = .stopped
+    }
+
     func restoreFromStore() {
+        guard store?.sourceActive == true else { return } // 未导入源不自动恢复播放
         guard book == nil,
               let d = UserDefaults.standard.data(forKey: "lastBook"),
               let b = try? JSONDecoder().decode(Book.self, from: d) else { return }
@@ -313,10 +356,12 @@ final class Player: ObservableObject {
     }
 
     func play(book: Book, chapters: [Chapter], index: Int) {
+        guard store?.sourceActive == true else { return } // 未导入源不能播放
         self.book = book; self.chapters = chapters; self.index = index
         Task { await load() }
     }
     func resumePlay() {
+        guard store?.sourceActive == true else { return }
         if av != nil { toggle(); return }
         guard let book else { return }
         let chapterId = currentChapterId
@@ -332,6 +377,7 @@ final class Player: ObservableObject {
     }
 
     func load() async {
+        guard store?.sourceActive == true else { return }
         guard let book, chapters.indices.contains(index) else { return }
         let ch = chapters[index]
         let savedBookId = (try? JSONDecoder().decode(Book.self, from: UserDefaults.standard.data(forKey: "lastBook") ?? Data()))?.id
@@ -358,6 +404,7 @@ final class Player: ObservableObject {
             startAt = Double(store.skipIntro)
         }
         await MainActor.run {
+            guard store?.sourceActive == true else { return } // 请求期间源被清除则不播
             try? AVAudioSession.sharedInstance().setCategory(.playback)
             try? AVAudioSession.sharedInstance().setActive(true)
             av = AVPlayer(url: playURL)
@@ -418,6 +465,7 @@ final class Player: ObservableObject {
         next()
     }
     func toggle() {
+        guard store?.sourceActive == true else { return }
         if av == nil { resumePlay(); return }
         if playing { av?.pause() } else { av?.play(); av?.rate = rate }
         playing.toggle()
@@ -425,12 +473,12 @@ final class Player: ObservableObject {
         updateNowPlaying()
     }
     func playChapter(at i: Int) {
-        guard chapters.indices.contains(i) else { return }
+        guard store?.sourceActive == true, chapters.indices.contains(i) else { return }
         index = i
         Task { await load() }
     }
-    func next() { if index + 1 < chapters.count { index += 1; Task { await load() } } }
-    func prev() { if index > 0 { index -= 1; Task { await load() } } }
+    func next() { guard store?.sourceActive == true else { return }; if index + 1 < chapters.count { index += 1; Task { await load() } } }
+    func prev() { guard store?.sourceActive == true else { return }; if index > 0 { index -= 1; Task { await load() } } }
     func skip(_ seconds: Double) {
         guard let av else { return }
         let target = max(0, av.currentTime().seconds + seconds)
@@ -468,6 +516,7 @@ final class Player: ObservableObject {
         }
     }
     func downloadCurrent() {
+        guard store?.sourceActive == true else { return }
         guard let book, currentChapterId > 0, !downloading else { return }
         let bookId = book.id
         let chapterId = currentChapterId
@@ -548,7 +597,7 @@ final class Player: ObservableObject {
             c.nextTrackCommand.isEnabled = true
             c.previousTrackCommand.isEnabled = true
             c.playCommand.addTarget { [weak self] _ in
-                guard let self else { return .commandFailed }
+                guard let self, self.store?.sourceActive == true else { return .commandFailed }
                 if self.av == nil { self.resumePlay() } else { self.av?.play(); self.av?.rate = self.rate; self.playing = true; self.updateNowPlaying() }
                 return .success
             }
@@ -576,11 +625,16 @@ func importSourceData(_ data: Data, filename: String, store: Store) -> String {
         ?? String(decoding: bytes, as: UTF8.self)
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return "导入失败：内容为空" }
+    // 不自带源、也不假装支持其他源：只有听友FM源导入后才生效。
+    // 不支持的源不保存、不启用（已有已生效源时也不会被顶掉）。
+    guard isSupportedSourceContent(trimmed) else {
+        return "该源暂不支持，目前仅支持听友FM源"
+    }
 
     func save(_ name: String) -> String {
         store.sourceName = name
         store.sourceContent = trimmed
-        return "导入成功：\(name)"
+        return "导入成功：\(name)，已生效"
     }
     // JSON 源（Legado 格式：对象或数组，含 bookSourceName）
     if let obj = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) {
@@ -603,29 +657,84 @@ func importSourceData(_ data: Data, filename: String, store: Store) -> String {
     if lower.contains("tingyoufm") || lower.contains("tingyou.fm") || trimmed.contains("听友") {
         return save("[听]听友FM")
     }
-    if lower.contains("booksource") || lower.contains("searchurl") || lower.contains("rulecontent") {
-        let base = (filename as NSString).deletingPathExtension
-        return save(base.isEmpty ? "已导入源" : base)
-    }
-    return "导入失败：没识别出书源格式（需要 JSON 或听友FM源文件）"
+    // 已通过听友FM特征校验（JSON 里没取到名字 / JS / 文本源都到这里）
+    return save("[听]听友FM")
 }
 
 func importSource(_ url: URL, store: Store) -> String {
+    // 文档选择器 asCopy: true 时文件已复制进 App 沙盒，可直接读；
+    // 仍保留安全作用域 + NSFileCoordinator 兜底，兼容其他来源的 URL。
     let scoped = url.startAccessingSecurityScopedResource()
     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-    var data: Data?
-    var coordError: NSError?
-    NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordError) { u in
-        data = try? Data(contentsOf: u)
+    var data = try? Data(contentsOf: url)
+    if data == nil {
+        var coordError: NSError?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordError) { u in
+            data = try? Data(contentsOf: u)
+        }
     }
-    if data == nil { data = try? Data(contentsOf: url) }
-    guard let data else { return "导入失败：读不到文件，请把文件先存到「文件」App 再选" }
+    guard let data, !data.isEmpty else {
+        return "导入失败：读不到「\(url.lastPathComponent)」，请确认文件已下载到本机（不是仅 iCloud 占位），或换粘贴/链接导入"
+    }
     return importSourceData(data, filename: url.lastPathComponent, store: store)
+}
+
+/// 系统文档选择器（UIKit），不用 SwiftUI 的 .fileImporter。
+/// 原因：.fileImporter 与同一视图上的 .alert 都是 SwiftUI presentation 修饰符，
+/// 两者叠在同一层级时真机上会互相冲突，表现为点按钮选择器不弹出/文件选不了。
+/// 这里直接从当前顶层 view controller present，绕开 SwiftUI presentation 冲突；
+/// forOpeningContentTypes: [.item] 不限制类型，json/txt/js/无扩展名/微信转存文件都能选；
+/// asCopy: true 把文件复制进 App 沙盒，免安全作用域权限问题。
+final class SourceDocumentPicker: NSObject, UIDocumentPickerDelegate {
+    static let shared = SourceDocumentPicker()
+    private var onPick: ((URL) -> Void)?
+
+    /// 弹出选择器；成功弹出返回 true，找不到顶层 VC 返回 false。
+    func present(onPick: @escaping (URL) -> Void) -> Bool {
+        guard let top = Self.topViewController() else { return false }
+        self.onPick = onPick
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = self
+        picker.modalPresentationStyle = .pageSheet
+        top.present(picker, animated: true)
+        return true
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        let callback = onPick
+        onPick = nil
+        guard let url = urls.first else { return }
+        // 等选择器收起动画结束再回调弹结果提示，避免和 dismiss 动画打架
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { callback?(url) }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        onPick = nil // 取消选择不报错、不弹提示
+    }
+
+    /// 当前顶层 view controller（穿过 presented / 导航栈 / Tab）
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = scenes.flatMap { $0.windows }.first { $0.isKeyWindow }
+            ?? scenes.flatMap { $0.windows }.first
+        guard var top = window?.rootViewController else { return nil }
+        while true {
+            if let presented = top.presentedViewController {
+                top = presented
+            } else if let nav = top as? UINavigationController, let visible = nav.visibleViewController {
+                top = visible
+            } else if let tab = top as? UITabBarController, let selected = tab.selectedViewController {
+                top = selected
+            } else {
+                return top
+            }
+        }
+    }
 }
 
 struct SourceManageView: View {
     @ObservedObject var store: Store
-    @State var importing = false
     @State var pasteText = ""
     @State var urlText = ""
     @State var msg = ""
@@ -635,19 +744,39 @@ struct SourceManageView: View {
     var body: some View {
         Form {
             Section("当前书源") {
-                Label(store.sourceName, systemImage: store.sourceContent.isEmpty ? "doc" : "checkmark.circle.fill")
+                HStack {
+                    Label(store.sourceActive ? store.sourceName : "未导入源",
+                          systemImage: store.sourceActive ? "checkmark.circle.fill" : "doc")
+                    Spacer()
+                    Text(store.sourceActive ? "已生效" : "未导入")
+                        .font(.subheadline)
+                        .foregroundStyle(store.sourceActive ? Color.primary : Color.secondary)
+                }
+                if !store.sourceActive {
+                    Text(store.sourceContent.isEmpty
+                         ? "尚未导入书源。导入听友FM源后，推荐、搜索和播放才会生效。"
+                         : "该源暂不支持，目前仅支持听友FM源，请清除后重新导入。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if !store.sourceContent.isEmpty {
                     Button("清除已导入源", role: .destructive) {
-                        store.sourceName = "未导入源"; store.sourceContent = ""
-                        show("已清除")
+                        store.clearSource()
+                        show("已清除，书源已失效")
                     }
                 }
             }
             Section("文件导入") {
-                Button { importing = true } label: {
+                Button {
+                    dismissKeyboard()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    let presented = SourceDocumentPicker.shared.present { url in
+                        show(importSource(url, store: store))
+                    }
+                    if !presented { show("导入失败：打不开文件选择器，请重试，或用粘贴/链接导入") }
+                } label: {
                     Label("选择源文件（JSON / JS / 文本）", systemImage: "folder")
                 }
-                Text("文件在微信里打不开时，先转发到「文件」App 再来选。")
+                Text("点上面按钮，在「文件」里选任意源文件（无扩展名、微信转存的也能选）。文件在微信里时，先存到「文件」App 再来选。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("粘贴导入") {
@@ -674,16 +803,8 @@ struct SourceManageView: View {
                 Button("完成") { focused = false; dismissKeyboard() }
             }
         }
-        // .item 允许任意文件，避免微信/无扩展名源文件在选择器里灰掉选不了
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: false) { r in
-            switch r {
-            case .success(let urls):
-                if let url = urls.first { show(importSource(url, store: store)) }
-                else { show("导入失败：没选到文件") }
-            case .failure(let e):
-                show("导入失败：\(e.localizedDescription)")
-            }
-        }
+        // 文件选择走 UIKit 文档选择器（SourceDocumentPicker），不再用 .fileImporter，
+        // 避免与这里的 .alert 同层 presentation 冲突导致选择器弹不出/选不了文件。
         .alert(msg, isPresented: $showMsg) { Button("好", role: .cancel) {} }
     }
     func importFromURL() async {
@@ -708,7 +829,10 @@ enum TBStyle {
     static let cardRadius: CGFloat = 20
     static let coverRadius: CGFloat = 10
     static let pageSpacing: CGFloat = 16
-    static let accent = Color.purple
+    /// 中性强调色：黑/白随深浅色自动反转，不用彩色
+    static let accent = Color.primary
+    /// 放在 accent 实底上的前景色（浅色白字、深色黑字）
+    static let onAccent = Color(.systemBackground)
 }
 
 struct BookRow: View {
@@ -819,6 +943,23 @@ struct VolumeView: UIViewRepresentable {
     func updateUIView(_ uiView: MPVolumeView, context: Context) {}
 }
 
+/// Apple Music 左下角同款音频输出选择（AirPlay 路由）：点按弹出系统输出选择
+/// （iPhone / 耳机 / 蓝牙等）。白色图标，不露默认蓝色；
+/// 无可用路由（如模拟器）时系统可能不显示按钮，属正常，不影响其他布局。
+struct RoutePickerView: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let v = AVRoutePickerView()
+        v.tintColor = .white
+        v.activeTintColor = .white
+        v.prioritizesVideoDevices = false
+        return v
+    }
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        uiView.tintColor = .white
+        uiView.activeTintColor = .white
+    }
+}
+
 // MARK: - Recommend
 
 // 三个主页面统一大标题：相同字号、相同顶部间距，避免导航栏大标题与自绘标题高低不一致
@@ -854,6 +995,7 @@ struct RecommendView: View {
     @State var suggestions: [String] = []
     @State var suggestTask: Task<Void, Never>?
     @FocusState var searchFocused: Bool
+    @State var showSourceManage = false
     let hotWords = ["三体", "盗墓笔记", "鬼吹灯", "凡人修仙传", "斗破苍穹", "庆余年", "雪中悍刀行", "诡秘之主"]
     let categories: [(String, String)] = [
         ("有声小说", "/listening-api/category?page=1&category=2"),
@@ -871,15 +1013,40 @@ struct RecommendView: View {
         NavigationStack {
             VStack(spacing: 12) {
                 PageTitle(title: "推荐")
+                if !store.sourceActive {
+                    // 未导入源：不加载推荐、不搜索（App 不自带源）
+                    Spacer()
+                    VStack(spacing: 14) {
+                        ZStack {
+                            Circle().fill(Color.primary.opacity(0.08)).frame(width: 84, height: 84)
+                            Image(systemName: "doc.badge.plus")
+                                .font(.system(size: 34)).foregroundStyle(Color.primary)
+                        }
+                        Text("尚未导入书源").font(.headline)
+                        Text("导入听友FM源后，推荐、搜索和播放才会生效")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button { showSourceManage = true } label: {
+                            Text("去导入")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(TBStyle.onAccent)
+                                .padding(.horizontal, 28).frame(height: 44)
+                                .background(Color.primary, in: Capsule())
+                        }
+                        .buttonStyle(PressScaleButtonStyle())
+                    }
+                    .padding(.horizontal, 40)
+                    Spacer()
+                } else {
                 HStack(spacing: 10) {
                     // 胶囊毛玻璃搜索框：聚焦时描边/阴影轻微变化
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(searchFocused ? Color.purple : Color.secondary)
+                            .foregroundStyle(searchFocused ? Color.primary : Color.secondary)
                         TextField("搜书名", text: $keyword)
                             .font(.system(size: 16))
-                            .tint(.purple)
+                            .tint(.primary)
                             .focused($searchFocused)
                             .submitLabel(.search)
                             .onSubmit { searchFocused = false; dismissKeyboard(); Task { await search() } }
@@ -898,31 +1065,27 @@ struct RecommendView: View {
                     .background(.ultraThinMaterial, in: Capsule())
                     .overlay(
                         Capsule().stroke(
-                            searchFocused ? Color.purple.opacity(0.55) : Color.primary.opacity(0.08),
+                            searchFocused ? Color.primary.opacity(0.35) : Color.primary.opacity(0.08),
                             lineWidth: searchFocused ? 1.2 : 0.7
                         )
                     )
-                    .shadow(color: searchFocused ? Color.purple.opacity(0.18) : Color.black.opacity(0.04),
+                    .shadow(color: Color.black.opacity(searchFocused ? 0.10 : 0.04),
                             radius: searchFocused ? 10 : 4, y: 2)
                     .animation(.spring(response: 0.35, dampingFraction: 0.85), value: searchFocused)
                     .animation(.spring(response: 0.3, dampingFraction: 0.85), value: keyword.isEmpty)
-                    // 胶囊渐变搜索按钮：与搜索框等高，空关键词时弱化（仍可点，原逻辑不变）
+                    // 黑白反色胶囊搜索按钮：与搜索框等高，空关键词时弱化（仍可点，原逻辑不变）
                     Button {
                         suggestions = []; searchFocused = false; dismissKeyboard()
                         Task { await search() }
                     } label: {
                         Text("搜索")
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(TBStyle.onAccent)
                             .lineLimit(1)
                             .padding(.horizontal, 20)
                             .frame(height: 44)
-                            .background(
-                                LinearGradient(colors: [.purple, .indigo],
-                                               startPoint: .topLeading, endPoint: .bottomTrailing),
-                                in: Capsule()
-                            )
-                            .shadow(color: Color.purple.opacity(0.3), radius: 8, y: 3)
+                            .background(Color.primary, in: Capsule())
+                            .shadow(color: Color.black.opacity(0.18), radius: 8, y: 3)
                     }
                     .buttonStyle(PressScaleButtonStyle())
                     .opacity(keyword.trimmingCharacters(in: .whitespaces).isEmpty ? 0.55 : 1)
@@ -940,7 +1103,7 @@ struct RecommendView: View {
                                 HStack(spacing: 10) {
                                     Image(systemName: store.searchHistory.contains(s) ? "clock" : "magnifyingglass")
                                         .font(.system(size: 13, weight: .medium))
-                                        .foregroundStyle(store.searchHistory.contains(s) ? Color.secondary : Color.purple)
+                                        .foregroundStyle(store.searchHistory.contains(s) ? Color.secondary : Color.primary)
                                         .frame(width: 18)
                                     Text(s).font(.system(size: 15)).lineLimit(1)
                                     Spacer()
@@ -984,12 +1147,12 @@ struct RecommendView: View {
                             } label: {
                                 Text(cat.0)
                                     .font(.subheadline.weight(selectedCategory == cat.0 ? .semibold : .regular))
-                                    .foregroundStyle(selectedCategory == cat.0 ? Color.white : Color.primary)
+                                    .foregroundStyle(selectedCategory == cat.0 ? TBStyle.onAccent : Color.primary)
                                     .padding(.horizontal, 15).padding(.vertical, 8)
                                     .background {
                                         if selectedCategory == cat.0 {
-                                            Capsule().fill(LinearGradient(colors: [.purple, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing))
-                                                .shadow(color: Color.purple.opacity(0.28), radius: 7, y: 3)
+                                            Capsule().fill(Color.primary)
+                                                .shadow(color: Color.black.opacity(0.16), radius: 7, y: 3)
                                         } else {
                                             Capsule().fill(Color(.secondarySystemFill))
                                         }
@@ -1010,6 +1173,7 @@ struct RecommendView: View {
                         .animation(.spring(response: 0.45, dampingFraction: 0.85), value: books.map { $0.id })
                         .scrollDismissesKeyboard(.interactively)
                 }
+                }
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 16)
@@ -1017,7 +1181,26 @@ struct RecommendView: View {
             .animation(.easeInOut(duration: 0.3), value: loading)
             .navigationBarHidden(true)
             .navigationDestination(for: Book.self) { b in ChapterView(book: b, player: player, store: store) }
-            .task { if books.isEmpty { await loadCategory(categories[0].1) } }
+            .task { if store.sourceActive && books.isEmpty { await loadCategory(categories[0].1) } }
+            .onChange(of: store.sourceActive) { _, active in
+                if active {
+                    // 导入成功后自动加载推荐
+                    if books.isEmpty { Task { await loadCategory(categories[0].1) } }
+                } else {
+                    // 清除源后立即失效：清空书单与联想
+                    books = []; msg = ""; suggestions = []; loading = false
+                }
+            }
+            .sheet(isPresented: $showSourceManage) {
+                NavigationStack {
+                    SourceManageView(store: store)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("完成") { showSourceManage = false }
+                            }
+                        }
+                }
+            }
             .onChange(of: keyword) { _, newValue in
                 // 防抖 300ms 再算联想，避免每敲一个字都刷新
                 suggestTask?.cancel()
@@ -1046,6 +1229,7 @@ struct RecommendView: View {
         return out
     }
     func loadCategory(_ path: String) async {
+        guard store.sourceActive else { return } // 未导入源不请求接口
         loading = true
         let req = apiRequest(path)
         if let (data, _) = try? await URLSession.shared.data(for: req),
@@ -1059,6 +1243,7 @@ struct RecommendView: View {
         loading = false
     }
     func search() async {
+        guard store.sourceActive else { return } // 未导入源不搜索
         let kw = keyword.trimmingCharacters(in: .whitespaces)
         guard !kw.isEmpty else { return }
         store.addSearch(kw)
@@ -1127,7 +1312,7 @@ struct ChapterPickerView: View {
                             jumpFocused = false; dismissKeyboard(); rangeStart = r.0
                         }
                         .buttonStyle(.bordered)
-                        .tint(rangeStart == r.0 ? .accentColor : .gray)
+                        .tint(rangeStart == r.0 ? Color.primary : Color.secondary)
                     }
                 }
             }
@@ -1167,7 +1352,7 @@ struct ChapterPickerView: View {
                                 }
                                 if isCurrent {
                                     Image(systemName: player.playing ? "waveform" : "pause.fill")
-                                        .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                                        .font(.caption.weight(.semibold)).foregroundStyle(TBStyle.onAccent)
                                         .frame(width: 24, height: 24)
                                         .background(TBStyle.accent, in: Circle())
                                 } else if isListened {
@@ -1176,7 +1361,7 @@ struct ChapterPickerView: View {
                                 }
                             }
                             .padding(.vertical, 11).padding(.horizontal, 10)
-                            .background(isCurrent ? TBStyle.accent.opacity(0.16) : Color.clear)
+                            .background(isCurrent ? TBStyle.accent.opacity(0.10) : Color.clear)
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                             .contentShape(Rectangle())
                         }.buttonStyle(.plain)
@@ -1216,7 +1401,47 @@ struct ChapterView: View {
     @State var loadingChapters = true
     @State var showPlayer = false
     @State var appeared = false
+    @State var showSourceManage = false
     var body: some View {
+        if !store.sourceActive {
+            // 未导入源：书架/历史点进来也只提示导入，不加载选集、不能播放
+            VStack(spacing: 14) {
+                ZStack {
+                    Circle().fill(Color.primary.opacity(0.08)).frame(width: 84, height: 84)
+                    Image(systemName: "doc.badge.plus")
+                        .font(.system(size: 34)).foregroundStyle(Color.primary)
+                }
+                Text("尚未导入书源").font(.headline)
+                Text("导入听友FM源后才能选集和播放")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button { showSourceManage = true } label: {
+                    Text("去导入")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(TBStyle.onAccent)
+                        .padding(.horizontal, 28).frame(height: 44)
+                        .background(Color.primary, in: Capsule())
+                }
+                .buttonStyle(PressScaleButtonStyle())
+            }
+            .padding(.horizontal, 40)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle("选集")
+            .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showSourceManage) {
+                NavigationStack {
+                    SourceManageView(store: store)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("完成") { showSourceManage = false }
+                            }
+                        }
+                }
+            }
+            .onChange(of: store.sourceActive) { _, active in
+                if active { Task { await load() } } // 导入后自动加载选集
+            }
+        } else {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .center, spacing: 16) {
@@ -1237,7 +1462,7 @@ struct ChapterView: View {
                             Button(store.shelf.contains(where: { $0.id == book.id }) ? "已在书架" : "加入书架") {
                                 store.toggleShelf(book)
                             }
-                            .buttonStyle(.borderedProminent).tint(TBStyle.accent)
+                            .buttonStyle(.borderedProminent).tint(TBStyle.accent).foregroundStyle(TBStyle.onAccent)
                             ShareLink(item: "\(book.title) https://tingyoufm.com") {
                                 Image(systemName: "square.and.arrow.up")
                             }.buttonStyle(.bordered).tint(TBStyle.accent)
@@ -1268,13 +1493,16 @@ struct ChapterView: View {
         .navigationBarTitleDisplayMode(.inline)
         .fullScreenCover(isPresented: $showPlayer) { PlayerView(player: player, store: store) }
         .task { await load() }
+        }
     }
     func play(_ i: Int) {
+        guard store.sourceActive else { return }
         dismissKeyboard()
         player.play(book: book, chapters: chapters, index: i)
         withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { showPlayer = true }
     }
     func load() async {
+        guard store.sourceActive else { loadingChapters = false; return }
         loadingChapters = true
         chapters = await fetchChapters(book.id)
         loadingChapters = false
@@ -1291,6 +1519,12 @@ struct ShelfView: View {
         NavigationStack {
             VStack(spacing: 12) {
             PageTitle(title: "书架").padding(.horizontal, 16)
+            if !store.sourceActive && !store.shelf.isEmpty {
+                Text("尚未导入书源，导入听友FM源后才能播放")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+            }
             List {
                 ForEach(store.shelf) { b in
                     NavigationLink(value: b) {
@@ -1341,7 +1575,7 @@ struct ShelfView: View {
                                 .font(.system(size: 34)).foregroundStyle(TBStyle.accent)
                         }
                         Text("书架还是空的").font(.headline)
-                        Text("去推荐页找一本喜欢的，加入书架慢慢听")
+                        Text(store.sourceActive ? "去推荐页找一本喜欢的，加入书架慢慢听" : "先在「我的 → 书源管理」导入听友FM源")
                             .font(.subheadline).foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
@@ -1390,8 +1624,8 @@ struct MineView: View {
                                     Image(uiImage: avatarImage).resizable().scaledToFill()
                                 } else {
                                     ZStack {
-                                        Circle().fill(Color.accentColor.opacity(0.15))
-                                        Image(systemName: "headphones").font(.title2).foregroundStyle(Color.accentColor)
+                                        Circle().fill(Color.primary.opacity(0.10))
+                                        Image(systemName: "headphones").font(.title2).foregroundStyle(Color.primary)
                                     }
                                 }
                             }
@@ -1421,7 +1655,8 @@ struct MineView: View {
 
                     VStack(spacing: 0) {
                         NavigationLink { SourceManageView(store: store) } label: {
-                            row("doc.text.fill", "书源管理", store.sourceName)
+                            row("doc.text.fill", "书源管理",
+                                store.sourceActive ? "\(store.sourceName) · 已生效" : "未导入")
                         }
                         Divider().padding(.leading, 60)
                         NavigationLink {
@@ -1592,7 +1827,7 @@ struct RootView: View {
                     .tabItem { Label("我的", systemImage: "person.circle.fill") }.tag(2)
             }
             .animation(.spring(response: 0.45, dampingFraction: 0.85), value: selectedTab)
-            if player.hasContent {
+            if store.sourceActive && player.hasContent {
                 MiniPlayerBar(player: player) { withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { showPlayer = true } }
                     .padding(.bottom, 74)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -1602,7 +1837,16 @@ struct RootView: View {
         .animation(.spring(response: 0.5, dampingFraction: 0.85), value: player.hasContent)
         .onAppear {
             player.store = store
-            player.restoreFromStore()
+            if store.sourceActive { player.restoreFromStore() } // 未导入不自动恢复
+        }
+        .onChange(of: store.sourceActive) { _, active in
+            if active {
+                player.restoreFromStore()
+            } else {
+                // 清除源立即失效：停播、关播放页、隐藏迷你条
+                showPlayer = false
+                player.stopAndClear()
+            }
         }
     }
 }
@@ -1618,9 +1862,17 @@ struct PlayerView: View {
     @State var showChapters = false
     @State var sheetChapters: [Chapter] = []
     @State var dragOffset: CGFloat = 0
-    @State var coverRGB = CoverRGB(r: 0.23, g: 0.16, b: 0.24)
+    @State var coverRGB = CoverRGB(r: 0.16, g: 0.16, b: 0.16)
     @State var appeared = false
     @State var sheetAppeared = false
+    @State var outputName = "iPhone"
+    /// 当前音频输出设备名（iPhone / AirPods 等），路由变化时刷新
+    func refreshOutputName() {
+        if let name = AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName,
+           !name.isEmpty {
+            outputName = name
+        }
+    }
     func fmt(_ t: Double) -> String {
         let s = Int(max(0, t))
         return String(format: "%d:%02d", s / 60, s % 60)
@@ -1628,17 +1880,46 @@ struct PlayerView: View {
     var sleepLabel: String {
         if player.sleepMinutes == 0 { return "定时" }
         if player.sleepMinutes == -1 { return "本集结束" }
+        // 显示真实剩余分钟（向上取整），播放中随进度刷新、暂停时由 TimelineView 兜底刷新
+        if let fire = player.sleepTimer?.fireDate {
+            let remain = max(1, Int(ceil(fire.timeIntervalSinceNow / 60)))
+            return "\(remain)分钟"
+        }
         return "\(player.sleepMinutes)分钟"
     }
+    /// 当前集是否已下载到本地（下载中/下载完成/切集时界面都会刷新重算）
+    var currentDownloaded: Bool {
+        guard let book = player.book, player.currentChapterId > 0 else { return false }
+        return FileManager.default.fileExists(atPath: localFileURL(bookId: book.id, chapterId: player.currentChapterId).path)
+    }
     var shownTime: Double { dragging ? dragValue * player.duration : player.current }
-    func bottomItem(_ icon: String, _ label: String) -> some View {
-        VStack(spacing: 5) {
-            Image(systemName: icon).font(.system(size: 21))
-            Text(label).font(.caption2)
+    /// 播放页右下角紧凑功能图标（Apple Music 式一排小图标）：
+    /// 图标为主 + 极小状态字（倍速档位/定时剩余/已下载），active 变亮带小圆点，
+    /// downloading 时图标换成转圈。触摸区 44×48。
+    func bottomItem(_ icon: String, _ label: String, active: Bool = false, downloading: Bool = false) -> some View {
+        VStack(spacing: 3) {
+            ZStack {
+                if downloading {
+                    ProgressView().tint(.white).controlSize(.small)
+                        .frame(height: 24)
+                } else {
+                    Image(systemName: icon)
+                        .font(.system(size: 20, weight: .medium))
+                        .frame(height: 24)
+                }
+                if active && !downloading {
+                    Circle().fill(.white).frame(width: 5, height: 5)
+                        .offset(x: 14, y: -13)
+                }
+            }
+            Text(label)
+                .font(.system(size: 9, weight: active ? .semibold : .medium))
+                .lineLimit(1).minimumScaleFactor(0.75)
         }
-        .foregroundStyle(.white.opacity(0.85))
-        .frame(maxWidth: .infinity)
+        .foregroundStyle(.white.opacity(active ? 1 : 0.68))
+        .frame(width: 44, height: 48)
         .contentShape(Rectangle())
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: active)
     }
     var body: some View {
         ZStack {
@@ -1761,34 +2042,71 @@ struct PlayerView: View {
                     VolumeView().frame(height: 32)
                     Image(systemName: "speaker.wave.3.fill").font(.system(size: 15))
                 }.foregroundStyle(.white.opacity(0.55))
-                // 底部一排小图标：倍速 / 定时 / 选集 / 下载
-                HStack(alignment: .top, spacing: 0) {
-                    Menu {
-                        ForEach([Float(0.75), Float(1.0), Float(1.25), Float(1.5), Float(2.0)], id: \.self) { r in
-                            Button { player.setRate(r) } label: {
-                                if player.rate == r {
-                                    Label("\(r, specifier: "%.2g")x", systemImage: "checkmark")
-                                } else { Text("\(r, specifier: "%.2g")x") }
+                // 底部一行（Apple Music 式）：左下音频输出选择，右下倍速/定时/选集/下载紧凑图标
+                HStack(alignment: .center, spacing: 8) {
+                    // 左下：路由选择器 + 当前输出设备名，点按弹出系统输出选择
+                    HStack(spacing: 6) {
+                        RoutePickerView()
+                            .frame(width: 30, height: 30)
+                        Text(outputName)
+                            .font(.system(size: 15, weight: .medium))
+                            .lineLimit(1).truncationMode(.tail)
+                            .frame(maxWidth: 104, alignment: .leading)
+                    }
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(height: 48)
+                    .accessibilityLabel("音频输出，当前 \(outputName)，点按切换")
+                    Spacer(minLength: 8)
+                    // 右下：四个紧凑小图标靠右对齐
+                    HStack(alignment: .center, spacing: 2) {
+                        Menu {
+                            ForEach([Float(0.75), Float(1.0), Float(1.25), Float(1.5), Float(2.0)], id: \.self) { r in
+                                Button { player.setRate(r) } label: {
+                                    if player.rate == r {
+                                        Label("\(r, specifier: "%.2g")×", systemImage: "checkmark")
+                                    } else { Text("\(r, specifier: "%.2g")×") }
+                                }
                             }
+                        } label: {
+                            bottomItem("speedometer", "\(String(format: "%.2g", player.rate))×",
+                                       active: player.rate != 1.0)
                         }
-                    } label: { bottomItem("speedometer", "\(String(format: "%.2g", player.rate))x") }
-                    Menu {
-                        Button("关闭") { player.setSleep(0) }
-                        Button("15 分钟") { player.setSleep(15) }
-                        Button("30 分钟") { player.setSleep(30) }
-                        Button("60 分钟") { player.setSleep(60) }
-                        Button("本集结束") { player.setSleep(-1) }
-                    } label: { bottomItem("moon.zzz", sleepLabel) }
-                    Button { withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { showChapters = true } } label: { bottomItem("list.bullet", "选集") }
-                    Button { player.downloadCurrent() } label: {
-                        bottomItem(player.downloading ? "arrow.down.circle.fill" : "arrow.down.circle",
-                                   player.downloading ? "下载中" : "下载")
+                        .accessibilityLabel("倍速，当前 \(String(format: "%.2g", player.rate)) 倍")
+                        // TimelineView 让暂停时定时剩余分钟也能自己刷新，不依赖播放进度
+                        TimelineView(.periodic(from: .now, by: 20)) { _ in
+                            Menu {
+                                Button("关闭") { player.setSleep(0) }
+                                Button("15 分钟") { player.setSleep(15) }
+                                Button("30 分钟") { player.setSleep(30) }
+                                Button("60 分钟") { player.setSleep(60) }
+                                Button("本集结束") { player.setSleep(-1) }
+                            } label: {
+                                bottomItem(player.sleepMinutes != 0 ? "moon.zzz.fill" : "moon.zzz",
+                                           sleepLabel, active: player.sleepMinutes != 0)
+                            }
+                            .accessibilityLabel("睡眠定时，\(sleepLabel)")
+                        }
+                        Button { withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { showChapters = true } } label: {
+                            bottomItem("list.bullet", "选集")
+                        }
+                        .buttonStyle(PressScaleButtonStyle())
+                        .accessibilityLabel("选集")
+                        Button { player.downloadCurrent() } label: {
+                            bottomItem(currentDownloaded ? "checkmark.circle.fill" : "arrow.down.circle",
+                                       player.downloading ? "下载中" : (currentDownloaded ? "已下载" : "下载"),
+                                       active: currentDownloaded || player.downloading,
+                                       downloading: player.downloading)
+                        }
+                        .buttonStyle(PressScaleButtonStyle())
+                        .accessibilityLabel(player.downloading ? "下载中" : (currentDownloaded ? "本集已下载" : "下载本集"))
                     }
                 }
-                .padding(.top, 4)
-                if !player.downloadMsg.isEmpty {
-                    Text(player.downloadMsg).font(.caption).foregroundStyle(.white.opacity(0.6))
-                }
+                .padding(.top, 14)
+                // 固定高度占位：下载提示出现/消失时底部行不上下跳
+                Text(player.downloadMsg.isEmpty ? " " : player.downloadMsg)
+                    .font(.caption).foregroundStyle(.white.opacity(0.6))
+                    .frame(height: 16)
+                    .animation(.easeInOut(duration: 0.25), value: player.downloadMsg)
                 Spacer(minLength: 10)
             }
             .padding(.horizontal, 28)
@@ -1813,6 +2131,7 @@ struct PlayerView: View {
                 }
         )
         .onAppear {
+            refreshOutputName()
             dragValue = player.progress
             withAnimation(.spring(response: 0.55, dampingFraction: 0.85)) { appeared = true }
         }
@@ -1822,6 +2141,9 @@ struct PlayerView: View {
                   let img = await CoverImageLoader.shared.image(cover, maxPixel: 200),
                   let rgb = extractDominantColor(from: img) else { return }
             coverRGB = rgb
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in
+            refreshOutputName()
         }
         .onChange(of: player.progress) { _, newValue in
             if !dragging { dragValue = newValue }
