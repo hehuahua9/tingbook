@@ -68,7 +68,7 @@ struct Chapter: Identifiable, Hashable { let id: Int; let title: String; var dur
 // App Group 未授权（未签名/签名未勾选/模拟器）时 UserDefaults(suiteName:) 可能仍返回对象
 // 但扩展读不到；这里全程静默降级，绝不影响播放。进度同步节流，避免频繁 reload 时间线。
 enum WidgetSync {
-    static let appGroupId = "group.com.tingbook.app"
+    static let appGroupId = "group.8b9a62a8a6a3b04f.1"
     private static var lastSyncAt: Date = .distantPast
     private static var lastSignature = ""
 
@@ -785,14 +785,24 @@ struct RuleEngine {
     /// 目录：先请求 bookUrl 详情页，ruleBookInfo.tocUrl 有值则去目录页，
     /// 无值则详情页本身就是目录页；nextTocUrl 自动翻全（上限 50 页、去重防循环）
     func fetchChapters(book: Book) async -> [Chapter] {
-        guard let (detailText, detailUrl) = await fetchText(template: book.id) else { return [] }
+        await fetchChaptersWithIntro(book: book).chapters
+    }
+
+    /// 目录 + 简介：详情页用 ruleBookInfo.intro 解析简介（通用规则，不硬编码站点），
+    /// 详情没取到时回退到列表带来的 intro
+    func fetchChaptersWithIntro(book: Book) async -> (chapters: [Chapter], intro: String) {
+        guard let (detailText, detailUrl) = await fetchText(template: book.id) else { return ([], book.intro) }
+        var intro = decodeHTMLEntities(eval(source.ruleBookInfo["intro"] ?? "",
+                                            ctx: context(from: detailText), base: detailUrl))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if intro.isEmpty { intro = book.intro }
         var tocText = detailText
         var tocUrl = detailUrl
         let tocRule = source.ruleBookInfo["tocUrl"] ?? ""
         if !tocRule.isEmpty {
             let target = resolveURL(eval(tocRule, ctx: context(from: detailText), base: detailUrl), base: detailUrl)
             if !target.isEmpty, target != detailUrl {
-                guard let fetched = await fetchText(template: target, base: detailUrl) else { return [] }
+                guard let fetched = await fetchText(template: target, base: detailUrl) else { return ([], intro) }
                 tocText = fetched.0
                 tocUrl = fetched.1
             }
@@ -840,7 +850,7 @@ struct RuleEngine {
             pageUrl = fetched.1
             visitedPages.insert(pageUrl)
         }
-        return chapters
+        return (chapters, intro)
     }
 
     /// 播放地址：请求 chapterUrl，ruleContent.content 提取最终音频直链
@@ -881,6 +891,10 @@ func fetchSearchBooks(keyword: String) async -> [Book]? {
 func fetchChapters(_ book: Book) async -> [Chapter] {
     guard let source = currentLegadoSource() else { return [] }
     return await RuleEngine(source: source).fetchChapters(book: book)
+}
+func fetchChaptersWithIntro(_ book: Book) async -> (chapters: [Chapter], intro: String) {
+    guard let source = currentLegadoSource() else { return ([], book.intro) }
+    return await RuleEngine(source: source).fetchChaptersWithIntro(book: book)
 }
 func fetchPlayURL(chapter: Chapter) async -> String? {
     guard let source = currentLegadoSource() else { return nil }
@@ -2605,6 +2619,8 @@ struct RecommendView: View {
     @State var suggestTask: Task<Void, Never>?
     @FocusState var searchFocused: Bool
     @State var showSourceManage = false
+    @State var showSearchResults = false
+    @State var searchKeyword = ""
     let hotWords = ["三体", "盗墓笔记", "鬼吹灯", "凡人修仙传", "斗破苍穹", "庆余年", "雪中悍刀行", "诡秘之主"]
     /// 推荐分类完全来自导入源的 exploreUrl；源里没写分类就只显示搜索
     var categories: [(String, String)] { store.exploreCategories }
@@ -2648,7 +2664,7 @@ struct RecommendView: View {
                             .tint(.primary)
                             .focused($searchFocused)
                             .submitLabel(.search)
-                            .onSubmit { searchFocused = false; dismissKeyboard(); Task { await search() } }
+                            .onSubmit { startSearch(keyword) }
                         if !keyword.isEmpty {
                             Button { keyword = ""; suggestions = [] } label: {
                                 Image(systemName: "xmark.circle.fill")
@@ -2673,10 +2689,7 @@ struct RecommendView: View {
                     .animation(.spring(response: 0.35, dampingFraction: 0.85), value: searchFocused)
                     .animation(.spring(response: 0.3, dampingFraction: 0.85), value: keyword.isEmpty)
                     // 黑白反色胶囊搜索按钮：与搜索框等高，空关键词时弱化（仍可点，原逻辑不变）
-                    Button {
-                        suggestions = []; searchFocused = false; dismissKeyboard()
-                        Task { await search() }
-                    } label: {
+                    Button { startSearch(keyword) } label: {
                         Text("搜索")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(TBStyle.onAccent)
@@ -2694,11 +2707,7 @@ struct RecommendView: View {
                 if searchFocused && !suggestions.isEmpty {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(suggestions, id: \.self) { s in
-                            Button {
-                                keyword = s; suggestions = []
-                                searchFocused = false; dismissKeyboard()
-                                Task { await search() }
-                            } label: {
+                            Button { startSearch(s) } label: {
                                 HStack(spacing: 10) {
                                     Image(systemName: store.searchHistory.contains(s) ? "clock" : "magnifyingglass")
                                         .font(.system(size: 13, weight: .medium))
@@ -2723,11 +2732,25 @@ struct RecommendView: View {
                         .combined(with: .scale(scale: 0.98, anchor: .top)))
                 }
                 if !store.searchHistory.isEmpty {
+                    HStack {
+                        Text("搜索历史").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                        Spacer()
+                        Button {
+                            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { store.searchHistory = [] }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "trash").font(.caption)
+                                Text("清空").font(.caption)
+                            }
+                            .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(PressScaleButtonStyle())
+                    }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             Image(systemName: "clock").font(.caption).foregroundStyle(.secondary)
                             ForEach(store.searchHistory, id: \.self) { kw in
-                                Button { keyword = kw; searchFocused = false; dismissKeyboard(); Task { await search() } } label: {
+                                Button { startSearch(kw) } label: {
                                     Text(kw).font(.caption).foregroundStyle(.primary).lineLimit(1)
                                         .padding(.horizontal, 11).padding(.vertical, 6)
                                         .background(Color(.secondarySystemFill), in: Capsule())
@@ -2782,6 +2805,9 @@ struct RecommendView: View {
             .animation(.easeInOut(duration: 0.3), value: loading)
             .navigationBarHidden(true)
             .navigationDestination(for: Book.self) { b in ChapterView(book: b, player: player, store: store) }
+            .navigationDestination(isPresented: $showSearchResults) {
+                SearchResultsView(initialKeyword: searchKeyword, player: player, store: store)
+            }
             .task {
                 if store.sourceActive && books.isEmpty, let first = categories.first {
                     if !categories.contains(where: { $0.0 == selectedCategory }) { selectedCategory = first.0 }
@@ -2849,17 +2875,106 @@ struct RecommendView: View {
         }
         loading = false
     }
-    func search() async {
+    /// 搜索统一入口：记录历史后跳转二级「搜索结果」页，推荐列表/分类保持原样
+    func startSearch(_ raw: String) {
         guard store.sourceActive else { return } // 未导入源不搜索
+        let kw = raw.trimmingCharacters(in: .whitespaces)
+        guard !kw.isEmpty else { return }
+        keyword = kw
+        store.addSearch(kw)
+        suggestions = []; searchFocused = false; dismissKeyboard()
+        searchKeyword = kw
+        showSearchResults = true
+    }
+}
+
+/// 二级搜索结果页：标题显示关键词+结果数，左上返回（系统导航栏，支持侧滑返回），
+/// 顶部搜索框预填关键词可再次搜索；点书进选集（复用 Book 导航目标）。
+struct SearchResultsView: View {
+    let initialKeyword: String
+    @ObservedObject var player: Player
+    @ObservedObject var store: Store
+    @State var keyword = ""
+    @State var results: [Book] = []
+    @State var msg = ""
+    @State var loading = false
+    @State var searchedKeyword = ""
+    @FocusState var searchFocused: Bool
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(searchFocused ? Color.primary : Color.secondary)
+                    TextField("搜书名", text: $keyword)
+                        .font(.system(size: 16))
+                        .tint(.primary)
+                        .focused($searchFocused)
+                        .submitLabel(.search)
+                        .onSubmit { Task { await runSearch() } }
+                    if !keyword.isEmpty {
+                        Button { keyword = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 16)).foregroundStyle(.tertiary)
+                        }.buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14).frame(height: 44)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(searchFocused ? Color.primary.opacity(0.35) : Color.primary.opacity(0.08),
+                                          lineWidth: searchFocused ? 1.2 : 0.7))
+                Button { Task { await runSearch() } } label: {
+                    Text("搜索").font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(TBStyle.onAccent).lineLimit(1)
+                        .padding(.horizontal, 20).frame(height: 44)
+                        .background(Color.primary, in: Capsule())
+                }
+                .buttonStyle(PressScaleButtonStyle())
+                .opacity(keyword.trimmingCharacters(in: .whitespaces).isEmpty ? 0.55 : 1)
+            }
+            HStack {
+                Text("「\(searchedKeyword)」").font(.headline).lineLimit(1)
+                if !loading { Text("\(results.count) 本").font(.subheadline).foregroundStyle(.secondary) }
+                Spacer()
+            }
+            if loading && results.isEmpty {
+                SkeletonBookList()
+            } else if results.isEmpty {
+                Spacer()
+                VStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 34)).foregroundStyle(.secondary)
+                    Text(msg.isEmpty ? "没搜到，换个书名试试" : msg)
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                Spacer()
+            } else {
+                List(results) { b in NavigationLink(value: b) { BookRow(b: b) } }
+                    .listStyle(.plain)
+                    .scrollDismissesKeyboard(.interactively)
+            }
+        }
+        .padding(.horizontal, 16).padding(.bottom, 16)
+        .navigationTitle("搜索结果")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            if keyword.isEmpty { keyword = initialKeyword }
+            if searchedKeyword.isEmpty { await runSearch() }
+        }
+    }
+    func runSearch() async {
+        guard store.sourceActive else { return }
         let kw = keyword.trimmingCharacters(in: .whitespaces)
         guard !kw.isEmpty else { return }
+        searchFocused = false; dismissKeyboard()
         store.addSearch(kw)
-        loading = true
+        searchedKeyword = kw
+        loading = true; msg = ""
         if let list = await fetchSearchBooks(keyword: kw) {
-            books = list
-            selectedCategory = ""
-            msg = books.isEmpty ? "没搜到" : ""
+            results = list
+            msg = list.isEmpty ? "没搜到，换个书名试试" : ""
         } else {
+            results = []
             msg = "搜索失败，检查网络"
         }
         loading = false
@@ -3055,6 +3170,15 @@ struct ChapterView: View {
     @State var showPlayer = false
     @State var appeared = false
     @State var showSourceManage = false
+    @State var intro = ""
+    @State var introExpanded = false
+    /// 简介：详情加载补全的优先，其次列表带来的
+    var displayIntro: String { intro.isEmpty ? book.intro : intro }
+    var effectiveBook: Book {
+        var b = book
+        if b.intro.isEmpty { b.intro = displayIntro }
+        return b
+    }
     var body: some View {
         if !store.sourceActive {
             // 未导入源：书架/历史点进来也只提示导入，不加载选集、不能播放
@@ -3114,7 +3238,7 @@ struct ChapterView: View {
                             .background(TBStyle.accent.opacity(0.12), in: Capsule())
                         HStack(spacing: 10) {
                             Button(store.shelf.contains(where: { $0.id == book.id }) ? "已在书架" : "加入书架") {
-                                store.toggleShelf(book)
+                                store.toggleShelf(effectiveBook)
                             }
                             .buttonStyle(.borderedProminent).tint(TBStyle.accent).foregroundStyle(TBStyle.onAccent)
                             ShareLink(item: book.id.hasPrefix("http") ? "\(book.title) \(book.id)" : book.title) {
@@ -3129,6 +3253,29 @@ struct ChapterView: View {
                 .background(Color(.secondarySystemGroupedBackground),
                             in: RoundedRectangle(cornerRadius: TBStyle.cardRadius, style: .continuous))
                 .shadow(color: Color.black.opacity(0.06), radius: 10, y: 4)
+                if !displayIntro.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("简介").font(.subheadline.weight(.semibold))
+                        Text(displayIntro)
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                            .lineSpacing(4)
+                            .lineLimit(introExpanded ? nil : 3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button(introExpanded ? "收起" : "展开") {
+                            withAnimation(.easeInOut(duration: 0.25)) { introExpanded.toggle() }
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Color.primary)
+                    }
+                    .padding(16)
+                    .background(Color(.secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: TBStyle.cardRadius, style: .continuous))
+                    .shadow(color: Color.black.opacity(0.06), radius: 10, y: 4)
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.25)) { introExpanded.toggle() }
+                    }
+                }
                 if let last = store.lastChapter(book),
                    let idx = chapters.firstIndex(where: { $0.id == last.chapterId }) {
                     Button { play(idx) } label: {
@@ -3160,7 +3307,9 @@ struct ChapterView: View {
     func load() async {
         guard store.sourceActive else { loadingChapters = false; return }
         loadingChapters = true
-        chapters = await fetchChapters(book)
+        let result = await fetchChaptersWithIntro(book)
+        chapters = result.chapters
+        intro = result.intro
         loadingChapters = false
         store.updateKnown(bookId: book.id, count: chapters.count)
     }
@@ -3557,16 +3706,39 @@ struct BookList: View {
 struct HistoryList: View {
     @ObservedObject var player: Player
     @ObservedObject var store: Store
+    @State var showClearConfirm = false
     var body: some View {
-        List(store.history) { h in
-            NavigationLink(value: h.book) {
-                VStack(alignment: .leading) {
-                    BookRow(b: h.book)
-                    Text("听到：\(h.chapterTitle)").font(.caption).foregroundStyle(.secondary)
+        List {
+            ForEach(store.history) { h in
+                NavigationLink(value: h.book) {
+                    VStack(alignment: .leading) {
+                        BookRow(b: h.book)
+                        Text("听到：\(h.chapterTitle)").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
+            }
+            .onDelete { offsets in
+                // 只删历史记录，不影响书架/下载/续播，也不停止当前播放
+                withAnimation { store.history.remove(atOffsets: offsets) }
             }
         }
         .navigationTitle("历史")
+        .toolbar {
+            if !store.history.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("清空") { showClearConfirm = true }
+                        .foregroundStyle(.primary)
+                }
+            }
+        }
+        .alert("清空播放历史？", isPresented: $showClearConfirm) {
+            Button("清空", role: .destructive) {
+                withAnimation { store.history = [] }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将删除全部 \(store.history.count) 条播放历史，不影响书架、下载和当前播放。")
+        }
         .navigationDestination(for: Book.self) { b in ChapterView(book: b, player: player, store: store) }
         .overlay { if store.history.isEmpty { Text("还没有听过").foregroundStyle(.secondary) } }
     }
@@ -3717,7 +3889,6 @@ struct RootView: View {
 struct PlayerView: View {
     @ObservedObject var player: Player
     @ObservedObject var store: Store
-    @Environment(\.dismiss) var dismiss
     @State var dragValue: Double = 0
     @State var dragging = false
     @State var showChapters = false
