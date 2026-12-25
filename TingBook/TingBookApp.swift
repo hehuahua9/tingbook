@@ -153,7 +153,7 @@ func parseYuetingbaBooks(_ html: String) -> [Book] {
         let alt = decodeHTMLEntities(firstGroup(#"<img[^>]+alt=["']([^"']+)["']"#, inner))
         var title = decodeHTMLEntities(inner.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression))
         if title.isEmpty { title = decodeHTMLEntities(firstGroup("《([^》]+)》", alt)) }
-        let author = decodeHTMLEntities(firstGroup("作者([^\-—]+)", alt))
+        let author = decodeHTMLEntities(firstGroup(#"作者([^\-—]+)"#, alt))
         if let old = byGuid[guid] {
             byGuid[guid] = Book(id: old.id,
                                 title: old.title.isEmpty ? title : old.title,
