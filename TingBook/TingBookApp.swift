@@ -2399,13 +2399,13 @@ struct VolumeView: UIViewRepresentable {
 struct RoutePickerView: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let v = AVRoutePickerView()
-        v.tintColor = UIColor.white.withAlphaComponent(0.85)
+        v.tintColor = UIColor.white.withAlphaComponent(0.7)
         v.activeTintColor = .white
         v.prioritizesVideoDevices = false
         return v
     }
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
-        uiView.tintColor = UIColor.white.withAlphaComponent(0.85)
+        uiView.tintColor = UIColor.white.withAlphaComponent(0.7)
         uiView.activeTintColor = .white
     }
 }
@@ -3594,6 +3594,28 @@ struct PlayerView: View {
         }
         return "\(player.sleepMinutes)分钟"
     }
+    /// 定时时长名称（二级菜单/默认快捷项共用）
+    func sleepName(_ minutes: Int) -> String {
+        minutes == -1 ? "本集结束" : "\(minutes) 分钟"
+    }
+    /// 一级菜单顶部只读状态行
+    var sleepStatusText: String {
+        if player.sleepMinutes == 0 { return "定时未开启" }
+        if player.sleepMinutes == -1 { return "定时：本集结束" }
+        if let fire = player.sleepTimer?.fireDate {
+            let remain = max(1, Int(ceil(fire.timeIntervalSinceNow / 60)))
+            return "定时：剩余 \(remain) 分钟"
+        }
+        return "定时：\(player.sleepMinutes) 分钟"
+    }
+    /// 二级菜单时长项（当前选中打勾，选中立即生效）
+    @ViewBuilder func sleepOptionButton(_ minutes: Int) -> some View {
+        Button { player.setSleep(minutes) } label: {
+            if player.sleepMinutes == minutes {
+                Label(sleepName(minutes), systemImage: "checkmark")
+            } else { Text(sleepName(minutes)) }
+        }
+    }
     /// 当前集是否已下载到本地（下载中/下载完成/切集时界面都会刷新重算）
     var currentDownloaded: Bool {
         guard let book = player.book, player.currentChapterId > 0 else { return false }
@@ -3634,12 +3656,14 @@ struct PlayerView: View {
                 .ignoresSafeArea()
 
             // 间距全部显式固定（Apple Music 均匀节奏），不用 VStack 统一 spacing 叠加。
-            // 唯一弹性空隙放在标题与进度条之间：进度条及以下板块整体靠页面最下方。
+            // 唯一弹性空隙放在顶部把手与封面之间：封面+章节名称整体下移靠近进度条，
+            // 进度条及以下板块位置不变，仍整体靠页面最下方。
             GeometryReader { geo in
             VStack(spacing: 0) {
                 Capsule().fill(.white.opacity(0.45)).frame(width: 40, height: 5)
                     .padding(.top, 8)
-                Color.clear.frame(height: 12)
+                // 全部额外高度留在这里，封面和标题整体下移
+                Spacer(minLength: 12)
                 if let book = player.book {
                     CoverImage(url: book.cover, maxPixel: 700)
                         .frame(width: min(292, geo.size.width - 56, max(200, geo.size.height * 0.34)),
@@ -3660,11 +3684,34 @@ struct PlayerView: View {
                         }
                         Spacer(minLength: 0)
                         Menu {
+                            // 倍速集成到更多菜单：二级菜单选倍速，当前打勾，选中立即生效（不回写设置默认倍速）
+                            Menu {
+                                ForEach([Float(0.75), Float(1.0), Float(1.25), Float(1.5), Float(2.0)], id: \.self) { r in
+                                    Button { player.setRate(r) } label: {
+                                        if player.rate == r {
+                                            Label("\(r, specifier: "%.2g")×", systemImage: "checkmark")
+                                        } else { Text("\(r, specifier: "%.2g")×") }
+                                    }
+                                }
+                            } label: {
+                                Label("播放倍速（\(String(format: "%.2g", player.rate))×）",
+                                      systemImage: "speedometer")
+                            }
+                            // 下载集成到更多菜单：未下载可点，下载中/已下载禁用并显示状态
+                            if player.downloading {
+                                Button {} label: { Label("下载中…", systemImage: "arrow.down.circle") }
+                                    .disabled(true)
+                            } else if currentDownloaded {
+                                Button {} label: { Label("已下载本集", systemImage: "checkmark.circle.fill") }
+                                    .disabled(true)
+                            } else {
+                                Button { player.downloadCurrent() } label: {
+                                    Label("下载本集", systemImage: "arrow.down.circle")
+                                }
+                            }
+                            Divider()
                             ShareLink(item: book.id.hasPrefix("http") ? "\(book.title) \(book.id)" : book.title) {
                                 Label("分享", systemImage: "square.and.arrow.up")
-                            }
-                            Button { player.downloadCurrent() } label: {
-                                Label(player.downloading ? "下载中…" : "下载本集", systemImage: "arrow.down.circle")
                             }
                             Button { store.toggleShelf(book) } label: {
                                 Label(store.shelf.contains(where: { $0.id == book.id }) ? "移出书架" : "加入书架",
@@ -3677,8 +3724,8 @@ struct PlayerView: View {
                         }
                     }
                 }
-                // 全部额外高度留在这里，进度条以下板块整体下移贴靠最下方
-                Spacer(minLength: 14)
+                // 标题与进度条之间只留固定小间距，封面+标题紧靠进度条
+                Color.clear.frame(height: 14)
                 // Apple Music 同款进度条：粗胶囊轨道、无滑块；拖动只更新显示，松手才跳转，点按可跳转
                 VStack(spacing: 6) {
                     GeometryReader { geo in
@@ -3751,48 +3798,55 @@ struct PlayerView: View {
                 }.foregroundStyle(.white.opacity(0.55))
                 // 音量条下移：与按钮行拉开，贴近下方底部功能键行
                 .padding(.top, 30)
-                // 底部一行（Apple Music 式）：左下音频输出选择，右下倍速/定时/选集/下载紧凑图标
+                // 底部一行（Apple Music 式）：左下音频输出选择，右下定时/选集紧凑图标（倍速/下载在 … 更多菜单）
                 HStack(alignment: .center, spacing: 8) {
-                    // 左下：路由选择器 + 当前输出设备名，点按弹出系统输出选择
-                    HStack(spacing: 4) {
+                    // 左下（Apple Music 同款）：输出图标在左、设备名在右，同一行灰白小字，
+                    // 图标与文字视觉居中对齐，无圆形底；点按图标弹出系统输出选择
+                    HStack(alignment: .center, spacing: 6) {
                         RoutePickerView()
-                            .frame(width: 24, height: 24)
+                            .frame(width: 20, height: 20)
                         Text(outputName)
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.system(size: 14, weight: .medium))
                             .lineLimit(1).truncationMode(.tail)
-                            .frame(maxWidth: 110, alignment: .leading)
+                            .frame(maxWidth: 120, alignment: .leading)
                     }
-                    .foregroundStyle(.white.opacity(0.65))
+                    .foregroundStyle(.white.opacity(0.7))
                     .frame(height: 40)
+                    .contentShape(Rectangle())
                     .accessibilityLabel("音频输出，当前 \(outputName)，点按切换")
                     Spacer(minLength: 8)
-                    // 右下：四个纯小图标靠右对齐（无文字，状态靠变亮/圆点/填充）
+                    // 右下：只留定时、选集两个纯小图标靠右对齐（倍速/下载已集成到标题旁 … 更多菜单）
                     HStack(alignment: .center, spacing: 0) {
+                        // 定时二级菜单：点按弹出（一级状态/默认快捷/关闭，二级选时长）
                         Menu {
-                            ForEach([Float(0.75), Float(1.0), Float(1.25), Float(1.5), Float(2.0)], id: \.self) { r in
-                                Button { player.setRate(r) } label: {
-                                    if player.rate == r {
-                                        Label("\(r, specifier: "%.2g")×", systemImage: "checkmark")
-                                    } else { Text("\(r, specifier: "%.2g")×") }
+                            Button {} label: { Text(sleepStatusText) }
+                                .disabled(true)
+                            if store.defaultSleep != 0 {
+                                Button { player.setSleep(store.defaultSleep) } label: {
+                                    if player.sleepMinutes == store.defaultSleep {
+                                        Label("按默认时长开启（\(sleepName(store.defaultSleep))）",
+                                              systemImage: "checkmark")
+                                    } else {
+                                        Text("按默认时长开启（\(sleepName(store.defaultSleep))）")
+                                    }
+                                }
+                            }
+                            Menu {
+                                sleepOptionButton(15)
+                                sleepOptionButton(30)
+                                sleepOptionButton(60)
+                                sleepOptionButton(-1)
+                            } label: {
+                                Label("定时关闭", systemImage: "moon.zzz")
+                            }
+                            if player.sleepMinutes != 0 {
+                                Button(role: .destructive) { player.setSleep(0) } label: {
+                                    Label("关闭定时", systemImage: "xmark.circle")
                                 }
                             }
                         } label: {
-                            bottomIcon("speedometer", active: player.rate != 1.0)
-                        }
-                        .accessibilityLabel("倍速，当前 \(String(format: "%.2g", player.rate)) 倍")
-                        Menu {
-                            Button("关闭") { player.setSleep(0) }
-                            Button("15 分钟") { player.setSleep(15) }
-                            Button("30 分钟") { player.setSleep(30) }
-                            Button("60 分钟") { player.setSleep(60) }
-                            Button("本集结束") { player.setSleep(-1) }
-                        } label: {
                             bottomIcon(player.sleepMinutes != 0 ? "moon.zzz.fill" : "moon.zzz",
                                        active: player.sleepMinutes != 0)
-                        } primaryAction: {
-                            // 点按直接按设置里的默认时长开启/关闭；长按仍可改选其他时长
-                            player.setSleep(player.sleepMinutes == store.defaultSleep && store.defaultSleep != 0
-                                            ? 0 : store.defaultSleep)
                         }
                         .accessibilityLabel("睡眠定时，\(sleepLabel)")
                         Button { withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { showChapters = true } } label: {
@@ -3800,14 +3854,8 @@ struct PlayerView: View {
                         }
                         .buttonStyle(PressScaleButtonStyle())
                         .accessibilityLabel("选集")
-                        Button { player.downloadCurrent() } label: {
-                            bottomIcon(currentDownloaded ? "checkmark.circle.fill" : "arrow.down.circle",
-                                       active: currentDownloaded || player.downloading,
-                                       downloading: player.downloading)
-                        }
-                        .buttonStyle(PressScaleButtonStyle())
-                        .accessibilityLabel(player.downloading ? "下载中" : (currentDownloaded ? "本集已下载" : "下载本集"))
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 // 音量条紧贴底部功能键，只留 6pt 小间距
                 .padding(.top, 6)
