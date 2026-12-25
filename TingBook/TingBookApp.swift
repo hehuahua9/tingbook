@@ -30,7 +30,7 @@ struct Book: Identifiable, Hashable, Codable {
         count = try c.decodeIfPresent(Int.self, forKey: .count) ?? 0
     }
 }
-struct Chapter: Identifiable, Hashable { let id: Int; let title: String; var duration: Double = 0 }
+struct Chapter: Identifiable, Hashable { let id: Int; let title: String; var duration: Double = 0; var guid: String = "" }
 struct HistoryItem: Identifiable, Codable {
     var id: String { book.id }
     let book: Book
@@ -45,16 +45,118 @@ func dismissKeyboard() {
 
 // MARK: - API helpers
 
-/// 是否为目前支持的听友FM源。App 不自带源：只有导入并识别为听友FM源后，
+/// 支持的源类型。App 不自带源：只有导入并识别为听友FM源或悦听吧源后，
 /// 搜索/推荐/章节/播放才生效；未导入或导入其他源一律不请求接口。
-func isSupportedSourceContent(_ content: String) -> Bool {
+enum SourceKind { case none, tingyou, yuetingba }
+func sourceKind(of content: String) -> SourceKind {
     let lower = content.lowercased()
-    return lower.contains("tingyoufm") || lower.contains("tingyou.fm")
-        || lower.contains("listening-api") || content.contains("听友")
+    if lower.contains("yuetingba") || lower.contains("docs-listen") || content.contains("悦听吧") {
+        return .yuetingba
+    }
+    if lower.contains("tingyoufm") || lower.contains("tingyou.fm")
+        || lower.contains("listening-api") || content.contains("听友") {
+        return .tingyou
+    }
+    return .none
 }
-/// 当前已导入源是否已生效（读持久化内容，重启后仍有效）
-func sourceIsActive() -> Bool {
-    isSupportedSourceContent(UserDefaults.standard.string(forKey: "sourceContent") ?? "")
+func isSupportedSourceContent(_ content: String) -> Bool { sourceKind(of: content) != .none }
+/// 当前已导入源类型（读持久化内容，重启后仍有效）
+func currentSourceKind() -> SourceKind {
+    sourceKind(of: UserDefaults.standard.string(forKey: "sourceContent") ?? "")
+}
+/// 当前已导入源是否已生效
+func sourceIsActive() -> Bool { currentSourceKind() != .none }
+
+// MARK: - 悦听吧（yuetingba.cn）解析
+// 搜索/榜单/详情均为服务端渲染 HTML；播放走 /api/app/docs-listen/{章节GUID}/audio-url，
+// 返回纯文本签名 mp3 直链（约 10 分钟过期，每次播放现请求，不缓存直链）。无需登录。
+func yuetingbaRequest(_ urlString: String) -> URLRequest? {
+    guard let url = URL(string: urlString) else { return nil }
+    var req = URLRequest(url: url)
+    req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+    req.setValue("http://yuetingba.cn/", forHTTPHeaderField: "Referer")
+    req.setValue("web", forHTTPHeaderField: "X-Ytb-Device")
+    return req
+}
+func decodeHTMLEntities(_ text: String) -> String {
+    text.replacingOccurrences(of: "&amp;", with: "&")
+        .replacingOccurrences(of: "&quot;", with: "\"")
+        .replacingOccurrences(of: "&#39;", with: "'")
+        .replacingOccurrences(of: "&lt;", with: "<")
+        .replacingOccurrences(of: "&gt;", with: ">")
+        .replacingOccurrences(of: "&nbsp;", with: " ")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+/// 返回每条匹配的捕获组数组（第 0 组为整段匹配）
+func regexGroups(_ pattern: String, _ text: String) -> [[String]] {
+    guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else { return [] }
+    let ns = text as NSString
+    return re.matches(in: text, range: NSRange(location: 0, length: ns.length)).map { m in
+        (0..<m.numberOfRanges).map { i in
+            m.range(at: i).location == NSNotFound ? "" : ns.substring(with: m.range(at: i))
+        }
+    }
+}
+func firstGroup(_ pattern: String, _ text: String) -> String {
+    regexGroups(pattern, text).first?.dropFirst().first ?? ""
+}
+/// 解析悦听吧搜索/榜单页的书单 HTML。书籍 id 用 "ytb:{GUID}" 与听友FM 数字 id 区分，
+/// 避免两个源的书架/历史/下载互相串扰。
+func parseYuetingbaBooks(_ html: String) -> [Book] {
+    let chunks = html.components(separatedBy: "box-list-item")
+    let parts = chunks.count > 1 ? Array(chunks.dropFirst()) : [html]
+    var seen = Set<String>()
+    var books: [Book] = []
+    for part in parts {
+        let guid = firstGroup(#"/book/detail/([0-9a-f]{8}-[0-9a-f-]{27})"#, part)
+        guard !guid.isEmpty, !seen.contains(guid) else { continue }
+        var title = decodeHTMLEntities(firstGroup(#"text-title[^>]*>([^<]+)</a>"#, part))
+        if title.isEmpty {
+            let alt = decodeHTMLEntities(firstGroup(#"<img[^>]+alt=["']([^"']+)["']"#, part))
+            title = decodeHTMLEntities(firstGroup("《([^》]+)》", alt))
+        }
+        guard !title.isEmpty else { continue }
+        seen.insert(guid)
+        let cover = decodeHTMLEntities(firstGroup(#"<img[^>]+src=["']([^"']+)["']"#, part))
+        var author = decodeHTMLEntities(firstGroup(#"作者：\s*(?:<[^>]+>)?([^<]+)"#, part))
+        if author.isEmpty {
+            author = decodeHTMLEntities(firstGroup(#"演播：\s*(?:<[^>]+>)?([^<]+)"#, part))
+        }
+        let count = Int(firstGroup(#"集数：\s*(\d+)"#, part)) ?? 0
+        books.append(Book(id: "ytb:" + guid, title: title, cover: cover, author: author, count: count))
+    }
+    if books.count > 1 { return books }
+    // 榜单/分类页若不是 box-list-item 结构：按详情链接全局兜底解析（封面链接 + 标题链接合并）
+    var byGuid: [String: Book] = [:]
+    var order: [String] = []
+    let links = regexGroups(#"<a[^>]+href=["'][^"']*/book/detail/([0-9a-f]{8}-[0-9a-f-]{27})/0["'][^>]*>(.*?)</a>"#, html)
+    for link in links where link.count >= 3 {
+        let guid = link[1]
+        let inner = link[2]
+        let cover = decodeHTMLEntities(firstGroup(#"<img[^>]+src=["']([^"']+)["']"#, inner))
+        let alt = decodeHTMLEntities(firstGroup(#"<img[^>]+alt=["']([^"']+)["']"#, inner))
+        var title = decodeHTMLEntities(inner.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression))
+        if title.isEmpty { title = decodeHTMLEntities(firstGroup("《([^》]+)》", alt)) }
+        let author = decodeHTMLEntities(firstGroup("作者([^\-—]+)", alt))
+        if let old = byGuid[guid] {
+            byGuid[guid] = Book(id: old.id,
+                                title: old.title.isEmpty ? title : old.title,
+                                cover: old.cover.isEmpty ? cover : old.cover,
+                                author: old.author.isEmpty ? author : old.author,
+                                count: old.count)
+        } else if !title.isEmpty || !cover.isEmpty {
+            byGuid[guid] = Book(id: "ytb:" + guid, title: title, cover: cover, author: author, count: 0)
+            order.append(guid)
+        }
+    }
+    let fallback = order.compactMap { byGuid[$0] }.filter { !$0.title.isEmpty }
+    return fallback.count > books.count ? fallback : books
+}
+func fetchYuetingbaBooks(_ urlString: String) async -> [Book]? {
+    guard let req = yuetingbaRequest(urlString),
+          let (data, _) = try? await URLSession.shared.data(for: req),
+          let html = String(data: data, encoding: .utf8) else { return nil }
+    return parseYuetingbaBooks(html)
 }
 
 func apiRequest(_ path: String) -> URLRequest {
@@ -73,14 +175,55 @@ func parseBooks(_ list: [[String: Any]]) -> [Book] {
 }
 func fetchChapters(_ bookId: String) async -> [Chapter] {
     guard sourceIsActive() else { return [] } // 未导入源不请求接口
+    if currentSourceKind() == .yuetingba {
+        // 悦听吧：详情页每页 200 集，路径尾数是起始偏移量（/0、/200、/400…）
+        guard bookId.hasPrefix("ytb:") else { return [] } // 不是悦听吧的书（切源后旧书架）
+        let guid = String(bookId.dropFirst(4))
+        var all: [Chapter] = []
+        var seen = Set<String>()
+        var offset = 0
+        while offset <= 10000 {
+            guard let req = yuetingbaRequest("http://yuetingba.cn/book/detail/\(guid)/\(offset)"),
+                  let (data, _) = try? await URLSession.shared.data(for: req),
+                  let html = String(data: data, encoding: .utf8) else { break }
+            let links = regexGroups(#"href=["'](?:https?://yuetingba\.cn)?/book/ting/([0-9a-f]{8}-[0-9a-f-]{27})["'][^>]*>([^<]{1,80})</a>"#, html)
+            var added = 0
+            for link in links where link.count >= 3 {
+                let cg = link[1]
+                let title = decodeHTMLEntities(link[2])
+                guard !title.isEmpty, !seen.contains(cg) else { continue }
+                seen.insert(cg)
+                all.append(Chapter(id: all.count + 1, title: title, guid: cg))
+                added += 1
+            }
+            if added == 0 || added < 200 { break }
+            offset += 200
+        }
+        return all
+    }
+    guard !bookId.hasPrefix("ytb:") else { return [] } // 悦听吧的书需切回悦听吧源
     let req = apiRequest("/listening-api/chapters/\(bookId)")
     guard let (data, _) = try? await URLSession.shared.data(for: req),
           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let list = obj["chapters"] as? [[String: Any]] else { return [] }
     return list.map { Chapter(id: $0["index"] as? Int ?? 0, title: $0["title"] as? String ?? "", duration: ($0["duration"] as? NSNumber)?.doubleValue ?? 0) }
 }
-func fetchPlayURL(bookId: String, chapterId: Int) async -> String? {
+func fetchPlayURL(bookId: String, chapterId: Int, chapterGuid: String = "") async -> String? {
     guard sourceIsActive() else { return nil } // 未导入源不请求接口
+    if currentSourceKind() == .yuetingba {
+        // 悦听吧：按章节 GUID 现请求签名直链（约 10 分钟过期，勿缓存）
+        var guid = chapterGuid
+        if guid.isEmpty {
+            guid = await fetchChapters(bookId).first(where: { $0.id == chapterId })?.guid ?? ""
+        }
+        guard !guid.isEmpty,
+              let req = yuetingbaRequest("http://yuetingba.cn/api/app/docs-listen/\(guid)/audio-url"),
+              let (data, _) = try? await URLSession.shared.data(for: req),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        let url = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return url.hasPrefix("http") ? url : nil
+    }
+    guard !bookId.hasPrefix("ytb:") else { return nil }
     var req = apiRequest("/listening-api/play")
     req.httpMethod = "POST"
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -93,7 +236,8 @@ func documentsDir() -> URL {
     FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
 }
 func localFileURL(bookId: String, chapterId: Int) -> URL {
-    documentsDir().appendingPathComponent("\(bookId)-\(chapterId).m4a")
+    let safe = bookId.replacingOccurrences(of: ":", with: "_").replacingOccurrences(of: "/", with: "_")
+    return documentsDir().appendingPathComponent("\(safe)-\(chapterId).m4a")
 }
 
 // MARK: - Cover image cache / downsampling / dominant color
@@ -192,8 +336,9 @@ final class Store: ObservableObject {
     @Published var sourceContent: String = UserDefaults.standard.string(forKey: "sourceContent") ?? "" {
         didSet { UserDefaults.standard.set(sourceContent, forKey: "sourceContent") }
     }
-    /// 已导入源是否已生效：只有听友FM源才生效，未导入/其他源均为 false
-    var sourceActive: Bool { isSupportedSourceContent(sourceContent) }
+    /// 已导入源类型与是否已生效（听友FM/悦听吧才生效，未导入/其他源为 none/false）
+    var sourceKind: SourceKind { currentSourceKind() }
+    var sourceActive: Bool { sourceKind != .none }
     func clearSource() {
         sourceName = "未导入源"
         sourceContent = ""
@@ -312,12 +457,129 @@ final class Player: ObservableObject {
     var cachedArtworkBookId = ""
     var remoteCommandsConfigured = false
     weak var store: Store?
+    // 音频打断自动恢复：微信/QQ 发语音录音、来电、其他 App 播放音乐/视频时，
+    // 系统会打断我们的播放（听书只播放不用麦克风，无法也不应阻止对方录音）。
+    // 打断前正在播才记标志，打断结束且系统允许恢复时自动无缝续播；
+    // 手动暂停/睡眠定时/清除源/耳机拔出都会清掉标志，绝不误恢复。
+    var wasPlayingBeforeInterruption = false
+    var wasPlayingBeforeSecondaryAudio = false
+    var audioObservers: [NSObjectProtocol] = []
+
+    init() {
+        let nc = NotificationCenter.default
+        audioObservers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+            self?.handleInterruption(n)
+        })
+        audioObservers.append(nc.addObserver(forName: AVAudioSession.silenceSecondaryAudioHintNotification, object: nil, queue: .main) { [weak self] n in
+            self?.handleSilenceSecondaryHint(n)
+        })
+        audioObservers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
+            self?.handleRouteChange(n)
+        })
+    }
+    deinit { audioObservers.forEach { NotificationCenter.default.removeObserver($0) } }
+
+    /// 只播放、不录音：.playback 类别不请求麦克风权限、不占用麦克风，
+    /// 微信/QQ 录语音时系统正常打断我们，结束后我们再自动恢复。
+    /// 不用 .mixWithOthers：其他 App 播放音乐时我们应暂停而不是混音叠播。
+    func configureAudioSession() {
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
+    }
+    @discardableResult
+    func activateAudioSession() -> Bool {
+        configureAudioSession()
+        do { try AVAudioSession.sharedInstance().setActive(true); return true }
+        catch { return false }
+    }
+    /// 主动停播时通知其他 App 可以恢复（只在停播时用，不抢占）。
+    func deactivateAudioSession() {
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+    func clearAutoResumeFlags() {
+        wasPlayingBeforeInterruption = false
+        wasPlayingBeforeSecondaryAudio = false
+    }
+    /// 打断/其他音频结束后自动无缝恢复：重新激活 session，从打断位置继续播。
+    /// 恢复失败不崩溃，保留暂停状态供手动播放。
+    func resumeAfterInterruption() {
+        guard store?.sourceActive == true, let av, book != nil else { return }
+        guard activateAudioSession() else {
+            playing = false
+            updateNowPlaying()
+            return
+        }
+        av.play()
+        av.rate = rate
+        playing = true
+        saveResume()
+        updateNowPlaying() // 单次赋值带齐缓存封面，锁屏封面不闪
+    }
+    func handleInterruption(_ n: Notification) {
+        guard let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        switch type {
+        case .began:
+            // 次要音频提示已先暂停并记了标志时，不要覆盖掉待恢复状态
+            if playing {
+                wasPlayingBeforeInterruption = true
+                av?.pause()
+                playing = false
+                saveResume()
+                updateNowPlaying()
+            }
+        case .ended:
+            let rawOptions = n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let shouldResume = AVAudioSession.InterruptionOptions(rawValue: rawOptions).contains(.shouldResume)
+            let shouldAutoResume = wasPlayingBeforeInterruption && shouldResume
+            clearAutoResumeFlags()
+            if shouldAutoResume { resumeAfterInterruption() }
+        @unknown default:
+            break
+        }
+    }
+    /// 其他 App 开始/结束播放音频的提示，做兜底：开始时暂停并记标志，结束时恢复。
+    /// 已由 interruption 处理时不重复处理，避免重复恢复/误恢复。
+    func handleSilenceSecondaryHint(_ n: Notification) {
+        guard let raw = n.userInfo?[AVAudioSessionSilenceSecondaryAudioHintTypeKey] as? UInt,
+              let type = AVAudioSession.SilenceSecondaryAudioHintType(rawValue: raw) else { return }
+        switch type {
+        case .begin:
+            if playing && !wasPlayingBeforeInterruption {
+                wasPlayingBeforeSecondaryAudio = true
+                av?.pause()
+                playing = false
+                saveResume()
+                updateNowPlaying()
+            }
+        case .end:
+            let shouldAutoResume = wasPlayingBeforeSecondaryAudio && !wasPlayingBeforeInterruption
+            wasPlayingBeforeSecondaryAudio = false
+            if shouldAutoResume { resumeAfterInterruption() }
+        @unknown default:
+            break
+        }
+    }
+    func handleRouteChange(_ n: Notification) {
+        guard let raw = n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+        // 耳机拔出/蓝牙断开：按惯例暂停且不自动恢复，避免突然外放
+        if reason == .oldDeviceUnavailable {
+            clearAutoResumeFlags()
+            if playing {
+                av?.pause()
+                playing = false
+                saveResume()
+                updateNowPlaying()
+            }
+        }
+    }
 
     var hasContent: Bool { book != nil && !title.isEmpty }
 
     /// 清除源时立即停播并清空当前播放（迷你条随之隐藏，锁屏信息移除）。
     /// 书架/历史/下载和续播记录保留，重新导入源后可恢复。
     func stopAndClear() {
+        clearAutoResumeFlags() // 清除源停播后，打断结束不要自动恢复
         saveResume()
         av?.pause()
         av = nil
@@ -334,6 +596,7 @@ final class Player: ObservableObject {
         downloading = false; downloadMsg = ""
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
+        deactivateAudioSession()
     }
 
     func restoreFromStore() {
@@ -393,7 +656,7 @@ final class Player: ObservableObject {
         var url: URL?
         if FileManager.default.fileExists(atPath: local.path) {
             url = local
-        } else if let s = await fetchPlayURL(bookId: book.id, chapterId: ch.id) {
+        } else if let s = await fetchPlayURL(bookId: book.id, chapterId: ch.id, chapterGuid: ch.guid) {
             url = URL(string: s)
         }
         guard let playURL = url else { return }
@@ -405,8 +668,8 @@ final class Player: ObservableObject {
         }
         await MainActor.run {
             guard store?.sourceActive == true else { return } // 请求期间源被清除则不播
-            try? AVAudioSession.sharedInstance().setCategory(.playback)
-            try? AVAudioSession.sharedInstance().setActive(true)
+            clearAutoResumeFlags()
+            activateAudioSession()
             av = AVPlayer(url: playURL)
             av?.volume = 1.0
             if startAt > 0 {
@@ -455,6 +718,7 @@ final class Player: ObservableObject {
     }
     func handleEnded() {
         if sleepMinutes == -1 {
+            clearAutoResumeFlags() // 定时到点停播后不要被打断结束误恢复
             sleepMinutes = 0
             playing = false
             current = 0; progress = 0
@@ -466,9 +730,18 @@ final class Player: ObservableObject {
     }
     func toggle() {
         guard store?.sourceActive == true else { return }
-        if av == nil { resumePlay(); return }
-        if playing { av?.pause() } else { av?.play(); av?.rate = rate }
-        playing.toggle()
+        if av == nil { clearAutoResumeFlags(); resumePlay(); return }
+        if playing {
+            clearAutoResumeFlags() // 手动暂停后不要被打断/其他音频结束误恢复
+            av?.pause()
+            playing = false
+            deactivateAudioSession()
+        } else {
+            clearAutoResumeFlags()
+            guard activateAudioSession() else { playing = false; updateNowPlaying(); return }
+            av?.play(); av?.rate = rate
+            playing = true
+        }
         saveResume()
         updateNowPlaying()
     }
@@ -507,7 +780,9 @@ final class Player: ObservableObject {
         if minutes > 0 {
             sleepTimer = Timer.scheduledTimer(withTimeInterval: Double(minutes) * 60, repeats: false) { [weak self] _ in
                 guard let self else { return }
+                self.clearAutoResumeFlags() // 睡眠定时停播后不要自动恢复
                 self.av?.pause()
+                self.deactivateAudioSession()
                 self.playing = false
                 self.sleepMinutes = 0
                 self.saveResume()
@@ -520,13 +795,14 @@ final class Player: ObservableObject {
         guard let book, currentChapterId > 0, !downloading else { return }
         let bookId = book.id
         let chapterId = currentChapterId
+        let chapterGuid = chapters.indices.contains(index) ? chapters[index].guid : ""
         let dest = localFileURL(bookId: bookId, chapterId: chapterId)
         if FileManager.default.fileExists(atPath: dest.path) { downloadMsg = "本集已下载"; return }
         downloading = true
         downloadMsg = "下载中…"
         Task {
             var ok = false
-            if let s = await fetchPlayURL(bookId: bookId, chapterId: chapterId), let url = URL(string: s),
+            if let s = await fetchPlayURL(bookId: bookId, chapterId: chapterId, chapterGuid: chapterGuid), let url = URL(string: s),
                let (tmp, _) = try? await URLSession.shared.download(from: url) {
                 try? FileManager.default.removeItem(at: dest)
                 ok = (try? FileManager.default.moveItem(at: tmp, to: dest)) != nil
@@ -598,12 +874,16 @@ final class Player: ObservableObject {
             c.previousTrackCommand.isEnabled = true
             c.playCommand.addTarget { [weak self] _ in
                 guard let self, self.store?.sourceActive == true else { return .commandFailed }
-                if self.av == nil { self.resumePlay() } else { self.av?.play(); self.av?.rate = self.rate; self.playing = true; self.updateNowPlaying() }
+                self.clearAutoResumeFlags()
+                if self.av == nil { self.resumePlay() }
+                else if self.activateAudioSession() { self.av?.play(); self.av?.rate = self.rate; self.playing = true; self.updateNowPlaying() }
+                else { self.playing = false; self.updateNowPlaying(); return .commandFailed }
                 return .success
             }
             c.pauseCommand.addTarget { [weak self] _ in
                 guard let self else { return .commandFailed }
-                self.av?.pause(); self.playing = false; self.saveResume(); self.updateNowPlaying()
+                self.clearAutoResumeFlags() // 锁屏手动暂停后不要误恢复
+                self.av?.pause(); self.playing = false; self.deactivateAudioSession(); self.saveResume(); self.updateNowPlaying()
                 return .success
             }
             c.nextTrackCommand.addTarget { [weak self] _ in self?.next(); return .success }
@@ -625,10 +905,10 @@ func importSourceData(_ data: Data, filename: String, store: Store) -> String {
         ?? String(decoding: bytes, as: UTF8.self)
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return "导入失败：内容为空" }
-    // 不自带源、也不假装支持其他源：只有听友FM源导入后才生效。
+    // 不自带源、也不假装支持其他源：只有听友FM/悦听吧源导入后才生效。
     // 不支持的源不保存、不启用（已有已生效源时也不会被顶掉）。
     guard isSupportedSourceContent(trimmed) else {
-        return "该源暂不支持，目前仅支持听友FM源"
+        return "该源暂不支持，目前支持听友FM源和悦听吧源"
     }
 
     func save(_ name: String) -> String {
@@ -652,13 +932,8 @@ func importSourceData(_ data: Data, filename: String, store: Store) -> String {
             return save(base.isEmpty ? "已导入源" : base)
         }
     }
-    // JS / 文本源：识别听友FM
-    let lower = trimmed.lowercased()
-    if lower.contains("tingyoufm") || lower.contains("tingyou.fm") || trimmed.contains("听友") {
-        return save("[听]听友FM")
-    }
-    // 已通过听友FM特征校验（JSON 里没取到名字 / JS / 文本源都到这里）
-    return save("[听]听友FM")
+    // JS / 文本源：按特征识别
+    return save(sourceKind(of: trimmed) == .yuetingba ? "[听]悦听吧" : "[听]听友FM")
 }
 
 func importSource(_ url: URL, store: Store) -> String {
@@ -754,8 +1029,8 @@ struct SourceManageView: View {
                 }
                 if !store.sourceActive {
                     Text(store.sourceContent.isEmpty
-                         ? "尚未导入书源。导入听友FM源后，推荐、搜索和播放才会生效。"
-                         : "该源暂不支持，目前仅支持听友FM源，请清除后重新导入。")
+                         ? "尚未导入书源。导入书源后，推荐、搜索和播放才会生效。"
+                         : "该源暂不支持，目前支持听友FM源和悦听吧源，请清除后重新导入。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if !store.sourceContent.isEmpty {
@@ -997,7 +1272,20 @@ struct RecommendView: View {
     @FocusState var searchFocused: Bool
     @State var showSourceManage = false
     let hotWords = ["三体", "盗墓笔记", "鬼吹灯", "凡人修仙传", "斗破苍穹", "庆余年", "雪中悍刀行", "诡秘之主"]
-    let categories: [(String, String)] = [
+    var categories: [(String, String)] {
+        if store.sourceKind == .yuetingba {
+            return [
+                ("最新更新", "/top/latest/1"),
+                ("收听榜", "/top/plays/1"),
+                ("推荐榜", "/top/recommend/1"),
+                ("玄幻", "/book/1/1"),
+                ("历史", "/book/2/1"),
+                ("武侠", "/book/3/1")
+            ]
+        }
+        return tingyouCategories
+    }
+    let tingyouCategories: [(String, String)] = [
         ("有声小说", "/listening-api/category?page=1&category=2"),
         ("评书", "/listening-api/category?page=1&category=1"),
         ("玄幻奇幻", "/listening-api/category?page=1&category=2&type=46"),
@@ -1023,7 +1311,7 @@ struct RecommendView: View {
                                 .font(.system(size: 34)).foregroundStyle(Color.primary)
                         }
                         Text("尚未导入书源").font(.headline)
-                        Text("导入听友FM源后，推荐、搜索和播放才会生效")
+                        Text("导入书源后，推荐、搜索和播放才会生效")
                             .font(.subheadline).foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                         Button { showSourceManage = true } label: {
@@ -1181,14 +1469,18 @@ struct RecommendView: View {
             .animation(.easeInOut(duration: 0.3), value: loading)
             .navigationBarHidden(true)
             .navigationDestination(for: Book.self) { b in ChapterView(book: b, player: player, store: store) }
-            .task { if store.sourceActive && books.isEmpty { await loadCategory(categories[0].1) } }
-            .onChange(of: store.sourceActive) { _, active in
-                if active {
-                    // 导入成功后自动加载推荐
-                    if books.isEmpty { Task { await loadCategory(categories[0].1) } }
-                } else {
-                    // 清除源后立即失效：清空书单与联想
-                    books = []; msg = ""; suggestions = []; loading = false
+            .task {
+                if store.sourceActive && books.isEmpty {
+                    if !categories.contains(where: { $0.0 == selectedCategory }) { selectedCategory = categories[0].0 }
+                    await loadCategory(categories[0].1)
+                }
+            }
+            .onChange(of: store.sourceContent) { _, _ in
+                // 导入/切换/清除源：旧源书单立即失效，按新源重新加载推荐
+                books = []; msg = ""; suggestions = []; loading = false
+                if store.sourceActive {
+                    selectedCategory = categories[0].0
+                    Task { await loadCategory(categories[0].1) }
                 }
             }
             .sheet(isPresented: $showSourceManage) {
@@ -1231,6 +1523,16 @@ struct RecommendView: View {
     func loadCategory(_ path: String) async {
         guard store.sourceActive else { return } // 未导入源不请求接口
         loading = true
+        if store.sourceKind == .yuetingba {
+            if let list = await fetchYuetingbaBooks("http://yuetingba.cn" + path) {
+                books = list
+                msg = books.isEmpty ? "暂无书单" : ""
+            } else {
+                msg = "加载失败，检查网络"
+            }
+            loading = false
+            return
+        }
         let req = apiRequest(path)
         if let (data, _) = try? await URLSession.shared.data(for: req),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1248,6 +1550,21 @@ struct RecommendView: View {
         guard !kw.isEmpty else { return }
         store.addSearch(kw)
         loading = true
+        if store.sourceKind == .yuetingba {
+            var comps = URLComponents(string: "http://yuetingba.cn/Search")!
+            comps.queryItems = [URLQueryItem(name: "type", value: "1"),
+                                URLQueryItem(name: "name", value: kw),
+                                URLQueryItem(name: "pageIndex", value: "1")]
+            if let url = comps.url, let list = await fetchYuetingbaBooks(url.absoluteString) {
+                books = list
+                selectedCategory = ""
+                msg = books.isEmpty ? "没搜到" : ""
+            } else {
+                msg = "搜索失败，检查网络"
+            }
+            loading = false
+            return
+        }
         var req = apiRequest("/listening-api/search")
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1412,7 +1729,7 @@ struct ChapterView: View {
                         .font(.system(size: 34)).foregroundStyle(Color.primary)
                 }
                 Text("尚未导入书源").font(.headline)
-                Text("导入听友FM源后才能选集和播放")
+                Text("导入书源后才能选集和播放")
                     .font(.subheadline).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                 Button { showSourceManage = true } label: {
@@ -1463,7 +1780,7 @@ struct ChapterView: View {
                                 store.toggleShelf(book)
                             }
                             .buttonStyle(.borderedProminent).tint(TBStyle.accent).foregroundStyle(TBStyle.onAccent)
-                            ShareLink(item: "\(book.title) https://tingyoufm.com") {
+                            ShareLink(item: "\(book.title) \(book.id.hasPrefix("ytb:") ? "http://yuetingba.cn" : "https://tingyoufm.com")") {
                                 Image(systemName: "square.and.arrow.up")
                             }.buttonStyle(.bordered).tint(TBStyle.accent)
                         }
@@ -1520,7 +1837,7 @@ struct ShelfView: View {
             VStack(spacing: 12) {
             PageTitle(title: "书架").padding(.horizontal, 16)
             if !store.sourceActive && !store.shelf.isEmpty {
-                Text("尚未导入书源，导入听友FM源后才能播放")
+                Text("尚未导入书源，导入书源后才能播放")
                     .font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
@@ -1575,7 +1892,7 @@ struct ShelfView: View {
                                 .font(.system(size: 34)).foregroundStyle(TBStyle.accent)
                         }
                         Text("书架还是空的").font(.headline)
-                        Text(store.sourceActive ? "去推荐页找一本喜欢的，加入书架慢慢听" : "先在「我的 → 书源管理」导入听友FM源")
+                        Text(store.sourceActive ? "去推荐页找一本喜欢的，加入书架慢慢听" : "先在「我的 → 书源管理」导入书源")
                             .font(.subheadline).foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
@@ -1957,7 +2274,7 @@ struct PlayerView: View {
                         }
                         Spacer(minLength: 0)
                         Menu {
-                            ShareLink(item: "\(book.title) https://tingyoufm.com") {
+                            ShareLink(item: "\(book.title) \(book.id.hasPrefix("ytb:") ? "http://yuetingba.cn" : "https://tingyoufm.com")") {
                                 Label("分享", systemImage: "square.and.arrow.up")
                             }
                             Button { player.downloadCurrent() } label: {
