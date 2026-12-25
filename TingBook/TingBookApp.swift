@@ -104,7 +104,23 @@ struct LegadoSource {
 
     /// 解析源内容（JSON 对象或数组取第一个）。缺 searchUrl / ruleSearch.bookList
     /// 等关键字段时返回 nil，表示源格式不支持。
+    // 解析缓存：isValid/sourceActive 在界面刷新时被反复调用，避免每次重解析源 JSON
+    private static var parseCache: [String: LegadoSource] = [:]
+    private static var parseInvalid: Set<String> = []
+    private static let parseLock = NSLock()
     static func parse(_ content: String) -> LegadoSource? {
+        parseLock.lock()
+        if let hit = parseCache[content] { parseLock.unlock(); return hit }
+        if parseInvalid.contains(content) { parseLock.unlock(); return nil }
+        parseLock.unlock()
+        let result = parseUncached(content)
+        parseLock.lock()
+        if parseCache.count + parseInvalid.count > 16 { parseCache.removeAll(); parseInvalid.removeAll() }
+        if let result { parseCache[content] = result } else { parseInvalid.insert(content) }
+        parseLock.unlock()
+        return result
+    }
+    private static func parseUncached(_ content: String) -> LegadoSource? {
         guard let obj = try? JSONSerialization.jsonObject(with: Data(content.utf8)) else { return nil }
         let dict: [String: Any]?
         if let arr = obj as? [[String: Any]] { dict = arr.first }
@@ -169,10 +185,9 @@ struct LegadoSource {
 func currentLegadoSource() -> LegadoSource? {
     LegadoSource.parse(UserDefaults.standard.string(forKey: "sourceContent") ?? "")
 }
-/// 当前是否已导入可生效的书源
-func sourceIsActive() -> Bool { currentLegadoSource() != nil }
 
 func decodeHTMLEntities(_ text: String) -> String {
+    if !text.contains("&") { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
     var s = text
     let pairs = [("&amp;", "&"), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"),
                  ("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " ")]
@@ -180,9 +195,22 @@ func decodeHTMLEntities(_ text: String) -> String {
     return s.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
+/// 正则编译缓存：同一规则反复求值时不重复编译
+private var regexCache: [String: NSRegularExpression] = [:]
+private let regexLock = NSLock()
+func cachedRegex(_ pattern: String, options: NSRegularExpression.Options = []) -> NSRegularExpression? {
+    let key = pattern + "\u{1}" + String(options.rawValue)
+    regexLock.lock(); defer { regexLock.unlock() }
+    if let hit = regexCache[key] { return hit }
+    guard let re = try? NSRegularExpression(pattern: pattern, options: options) else { return nil }
+    if regexCache.count > 64 { regexCache.removeAll() }
+    regexCache[key] = re
+    return re
+}
+
 /// 返回每条匹配的捕获组数组（第 0 组为整段匹配）
 func regexGroups(_ pattern: String, _ text: String) -> [[String]] {
-    guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else { return [] }
+    guard let re = cachedRegex(pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else { return [] }
     let ns = text as NSString
     return re.matches(in: text, range: NSRange(location: 0, length: ns.length)).map { m in
         (0..<m.numberOfRanges).map { i in
@@ -202,15 +230,25 @@ final class HTMLElement {
     var innerHTML: String = ""
     init(tag: String) { self.tag = tag }
 
+    private var cachedClassList: [String]?
     var classList: [String] {
-        (attrs["class"] ?? "").split(separator: " ").map(String.init)
+        if let cachedClassList { return cachedClassList }
+        let list = (attrs["class"] ?? "").split(separator: " ").map(String.init)
+        cachedClassList = list
+        return list
     }
-    /// 全部后代文本（去标签、解实体、合并空白）
+    private var cachedTextContent: String?
+    /// 全部后代文本（去标签、解实体、合并空白，结果缓存）
     var textContent: String {
         if tag == "#text" { return text }
+        if let cachedTextContent { return cachedTextContent }
         let joined = children.map { $0.textContent }.joined(separator: " ")
-        let collapsed = joined.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        return decodeHTMLEntities(collapsed)
+        let collapsed = cachedRegex("\\s+").map {
+            $0.stringByReplacingMatches(in: joined, range: NSRange(location: 0, length: (joined as NSString).length), withTemplate: " ")
+        } ?? joined
+        let result = decodeHTMLEntities(collapsed)
+        cachedTextContent = result
+        return result
     }
     func descendants(matching step: HTMLSelectorStep) -> [HTMLElement] {
         var out: [HTMLElement] = []
@@ -228,9 +266,10 @@ struct HTMLSelectorStep {
     var kind: String // class / tag / id
     var value: String
     var index: Int? = nil
+    var parts: [String] = [] // class 选择器预拆分，匹配时不重复 split
     func matches(_ el: HTMLElement) -> Bool {
         switch kind {
-        case "class": return value.split(separator: ".").allSatisfy { el.classList.contains(String($0)) }
+        case "class": return parts.allSatisfy { el.classList.contains($0) }
         case "id": return el.attrs["id"] == value
         default: return el.tag == value.lowercased()
         }
@@ -239,7 +278,7 @@ struct HTMLSelectorStep {
     static func parse(_ raw: String) -> HTMLSelectorStep? {
         let s = raw.trimmingCharacters(in: .whitespaces)
         if s.isEmpty { return nil }
-        if s.hasPrefix(".") { return HTMLSelectorStep(kind: "class", value: String(s.dropFirst())) }
+        if s.hasPrefix(".") { let v = String(s.dropFirst()); return HTMLSelectorStep(kind: "class", value: v, parts: v.split(separator: ".").map(String.init)) }
         if s.hasPrefix("#") { return HTMLSelectorStep(kind: "id", value: String(s.dropFirst())) }
         let parts = s.split(separator: ".").map(String.init)
         guard let head = parts.first else { return nil }
@@ -250,7 +289,7 @@ struct HTMLSelectorStep {
                 index = n
                 rest = Array(rest.dropLast())
             }
-            return HTMLSelectorStep(kind: head, value: rest.joined(separator: "."), index: index)
+            return HTMLSelectorStep(kind: head, value: rest.joined(separator: "."), index: index, parts: head == "class" ? rest : [])
         }
         return HTMLSelectorStep(kind: "tag", value: head)
     }
@@ -483,7 +522,7 @@ struct RuleEngine {
                 let pattern = parts[i]
                 let replacement = i + 1 < parts.count ? parts[i + 1] : ""
                 if !pattern.isEmpty,
-                   let re = try? NSRegularExpression(pattern: pattern) {
+                   let re = cachedRegex(pattern) {
                     value = re.stringByReplacingMatches(
                         in: value, range: NSRange(location: 0, length: (value as NSString).length),
                         withTemplate: replacement)
@@ -499,6 +538,13 @@ struct RuleEngine {
         }
         // HTML 选择器链：class.a@tag.li@text
         guard case .html(let html) = ctx else { return "" }
+        let (steps, attr) = selectorChain(r)
+        guard let el = selectElements(steps, in: html).first else { return "" }
+        return attributeValue(el, attr: attr, base: base)
+    }
+
+    /// 解析 HTML 选择器链为步骤 + 末尾属性名（eval/evalAll 共用）
+    func selectorChain(_ r: String) -> (steps: [HTMLSelectorStep], attr: String) {
         let segments = r.split(separator: "@").map(String.init)
         var steps: [HTMLSelectorStep] = []
         var attr = "text"
@@ -511,8 +557,7 @@ struct RuleEngine {
                 steps.append(step)
             }
         }
-        guard let el = selectElements(steps, in: html).first else { return "" }
-        return attributeValue(el, attr: attr, base: base)
+        return (steps, attr)
     }
 
     func attributeValue(_ el: HTMLElement, attr: String, base: String) -> String {
@@ -548,18 +593,7 @@ struct RuleEngine {
             return jsonValues(r, in: root).map(RuleEngine.stringify)
         }
         guard case .html(let html) = ctx else { return [] }
-        let segments = r.split(separator: "@").map(String.init)
-        var steps: [HTMLSelectorStep] = []
-        var attr = "text"
-        for (i, seg) in segments.enumerated() {
-            let isSelector = seg.hasPrefix("class.") || seg.hasPrefix("tag.") || seg.hasPrefix("id.")
-                || seg.hasPrefix(".") || seg.hasPrefix("#")
-            if i == segments.count - 1 && !isSelector && !steps.isEmpty {
-                attr = seg.lowercased()
-            } else if let step = HTMLSelectorStep.parse(seg) {
-                steps.append(step)
-            }
-        }
+        let (steps, attr) = selectorChain(r)
         return selectElements(steps, in: html).map { attributeValue($0, attr: attr, base: base) }
     }
 
@@ -874,7 +908,7 @@ final class CoverImageLoader {
         if let hit = cached(urlString, maxPixel: maxPixel) { return hit }
         guard let url = URL(string: urlString), !urlString.isEmpty,
               let (data, _) = try? await URLSession.shared.data(from: url),
-              let img = Self.downsample(data, maxPixel: maxPixel) else { return nil }
+              let img = await Task.detached(priority: .userInitiated, operation: { Self.downsample(data, maxPixel: maxPixel) }).value else { return nil }
         let key = "\(urlString)#\(maxPixel)"
         cache.setObject(img, forKey: key as NSString)
         if let cg = img.cgImage {
@@ -1144,9 +1178,10 @@ final class Store: ObservableObject {
             UserDefaults.standard.set(0.0, forKey: "todaySeconds")
         }
     }
-    static func dayString() -> String {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f.string(from: Date())
-    }
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f
+    }()
+    static func dayString() -> String { dayFormatter.string(from: Date()) }
     func save<T: Encodable>(_ v: T, _ k: String) {
         if let d = try? JSONEncoder().encode(v) { UserDefaults.standard.set(d, forKey: k) }
     }
@@ -1159,9 +1194,11 @@ final class Store: ObservableObject {
         if let i = shelf.firstIndex(where: { $0.id == b.id }) { shelf.remove(at: i) } else { shelf.insert(b, at: 0) }
     }
     func record(_ b: Book, _ ch: Chapter) {
-        history.removeAll { $0.book.id == b.id }
-        history.insert(HistoryItem(book: b, chapterId: ch.id, chapterTitle: ch.title, date: Date()), at: 0)
-        listened.insert("\(b.id)-\(ch.id)")
+        var h = history
+        h.removeAll { $0.book.id == b.id }
+        h.insert(HistoryItem(book: b, chapterId: ch.id, chapterTitle: ch.title, date: Date()), at: 0)
+        history = h // 一次赋值只触发一次持久化
+        if !listened.contains("\(b.id)-\(ch.id)") { listened.insert("\(b.id)-\(ch.id)") }
         // 书架排序：最近听的排前面（播放时把这本书挪到书架顶部）
         if let i = shelf.firstIndex(where: { $0.id == b.id }), i > 0 {
             var book = shelf.remove(at: i)
@@ -1173,12 +1210,13 @@ final class Store: ObservableObject {
     func addSearch(_ kw: String) {
         let k = kw.trimmingCharacters(in: .whitespaces)
         guard !k.isEmpty else { return }
-        searchHistory.removeAll { $0 == k }
-        searchHistory.insert(k, at: 0)
-        if searchHistory.count > 12 { searchHistory = Array(searchHistory.prefix(12)) }
+        var h = searchHistory
+        h.removeAll { $0 == k }
+        h.insert(k, at: 0)
+        searchHistory = Array(h.prefix(12))
     }
     func updateKnown(bookId: String, count: Int) {
-        guard count > 0 else { return }
+        guard count > 0, knownCount[bookId] != count else { return }
         knownCount[bookId] = count
         if let i = shelf.firstIndex(where: { $0.id == bookId }), shelf[i].count != count {
             var b = shelf[i]; b.count = count; shelf[i] = b
@@ -1562,9 +1600,13 @@ final class Player: ObservableObject {
         resumePosition = UserDefaults.standard.double(forKey: "lastPosition")
         current = resumePosition
     }
+    private var lastSavedResumeBook: Book?
     func saveResume() {
         guard let book else { return }
-        if let d = try? JSONEncoder().encode(book) { UserDefaults.standard.set(d, forKey: "lastBook") }
+        if lastSavedResumeBook != book { // 同一本书不重复编码写入
+            lastSavedResumeBook = book
+            if let d = try? JSONEncoder().encode(book) { UserDefaults.standard.set(d, forKey: "lastBook") }
+        }
         UserDefaults.standard.set(currentChapterId, forKey: "lastChapterId")
         UserDefaults.standard.set(title, forKey: "lastChapterTitle")
         UserDefaults.standard.set(current, forKey: "lastPosition")
@@ -3514,19 +3556,6 @@ struct MineView: View {
     }
 }
 
-struct BookList: View {
-    let title: String
-    let books: [Book]
-    @ObservedObject var player: Player
-    @ObservedObject var store: Store
-    var body: some View {
-        List(books) { b in NavigationLink(value: b) { BookRow(b: b) } }
-            .navigationTitle(title)
-            .navigationDestination(for: Book.self) { b in ChapterView(book: b, player: player, store: store) }
-            .overlay { if books.isEmpty { Text("空空的，去推荐页添加吧").foregroundStyle(.secondary) } }
-    }
-}
-
 struct HistoryList: View {
     @ObservedObject var player: Player
     @ObservedObject var store: Store
@@ -4069,7 +4098,7 @@ struct PlayerView: View {
             // 封面主色取色：用降采样缓存图算一次，换书才重算
             guard let cover = player.book?.cover, !cover.isEmpty,
                   let img = await CoverImageLoader.shared.image(cover, maxPixel: 200),
-                  let rgb = extractDominantColor(from: img) else { return }
+                  let rgb = await Task.detached(priority: .userInitiated, operation: { extractDominantColor(from: img) }).value else { return }
             coverRGB = rgb
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in
