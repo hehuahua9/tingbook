@@ -28,6 +28,12 @@ enum AppVersion {
         // 灵动岛/锁屏媒体按钮也随 App 强调色走黑白。
         UIView.appearance().tintColor = .label
         UISwitch.appearance().onTintColor = .label
+        // 小组件播放/暂停、下一集意图（AudioPlaybackIntent）在主 App 进程后台执行：
+        // 启动即接线单例并注册闭包，App 被杀后点小组件按钮唤醒也能直接控制播放。
+        Player.shared.store = Store.shared
+        if Store.shared.sourceActive { Player.shared.restoreFromStore() }
+        TingBookIntentHandler.togglePlay = { Player.shared.toggle() }
+        TingBookIntentHandler.nextEpisode = { Player.shared.next() }
     }
     var body: some Scene { WindowGroup { RootView().tint(.primary) } }
 }
@@ -67,7 +73,8 @@ enum WidgetSync {
     private static var lastSignature = ""
 
     static func sync(bookTitle: String, chapterTitle: String, episode: Int, coverURL: String,
-                     playing: Bool, current: Double, duration: Double, force: Bool = false) {
+                     playing: Bool, current: Double, duration: Double, rate: Double = 1,
+                     force: Bool = false) {
         guard !bookTitle.isEmpty else { return }
         let signature = "\(bookTitle)|\(chapterTitle)|\(episode)|\(playing)"
         let now = Date()
@@ -84,7 +91,45 @@ enum WidgetSync {
         d.set(current.isFinite ? max(0, current) : 0, forKey: "widget.current")
         d.set(duration.isFinite ? max(0, duration) : 0, forKey: "widget.duration")
         d.set(now.timeIntervalSince1970, forKey: "widget.updatedAt")
+        // 进度自动走：写入按倍速折算的起止时间，小组件用
+        // ProgressView(timerInterval:) 由系统推进，暂停/无时长时清零静止显示。
+        let r = rate > 0 ? rate : 1
+        if playing, duration > 0, current < duration {
+            let start = now.addingTimeInterval(-max(0, current) / r)
+            d.set(start.timeIntervalSince1970, forKey: "widget.startAt")
+            d.set(start.addingTimeInterval(duration / r).timeIntervalSince1970, forKey: "widget.endAt")
+        } else {
+            d.set(0, forKey: "widget.startAt")
+            d.set(0, forKey: "widget.endAt")
+        }
         WidgetCenter.shared.reloadAllTimelines()
+        cacheCoverIfNeeded(coverURL)
+    }
+
+    /// 封面缓存到 App Group 容器：小组件直接读本地文件做模糊背景/封面，
+    /// 不必每次刷新都联网下载（扩展网络与内存都受限）。同 URL 只下一次。
+    private static var cachingCoverURL = ""
+    static func coverCacheURL() -> URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupId)?
+            .appendingPathComponent("widget-cover.img")
+    }
+    private static func cacheCoverIfNeeded(_ coverURL: String) {
+        guard let d = UserDefaults(suiteName: appGroupId),
+              !coverURL.isEmpty, coverURL != cachingCoverURL,
+              let url = URL(string: coverURL), url.scheme == "http" || url.scheme == "https",
+              let file = coverCacheURL() else { return }
+        if d.string(forKey: "widget.coverFileURL") == coverURL,
+           FileManager.default.fileExists(atPath: file.path) { return }
+        cachingCoverURL = coverURL
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            DispatchQueue.main.async { cachingCoverURL = "" }
+            guard let data, UIImage(data: data) != nil else { return }
+            try? data.write(to: file, options: .atomic)
+            d.set(coverURL, forKey: "widget.coverFileURL")
+            WidgetCenter.shared.reloadAllTimelines()
+        }.resume()
     }
 
     /// 清除源/停播时只标记暂停，保留最后听的书供小组件显示
@@ -92,6 +137,8 @@ enum WidgetSync {
         lastSignature = ""
         guard let d = UserDefaults(suiteName: appGroupId) else { return }
         d.set(false, forKey: "widget.playing")
+        d.set(0, forKey: "widget.startAt")
+        d.set(0, forKey: "widget.endAt")
         d.set(Date().timeIntervalSince1970, forKey: "widget.updatedAt")
         WidgetCenter.shared.reloadAllTimelines()
     }
@@ -855,6 +902,26 @@ func localFileURL(bookId: String, chapterId: Int) -> URL {
     for b in bookId.utf8 { hash = (hash ^ UInt64(b)) &* 1099511628211 }
     return documentsDir().appendingPathComponent("\(String(hash, radix: 16))-\(chapterId).m4a")
 }
+/// 提前缓存下一集的专用子目录：与用户主动下载（Documents 根目录 .m4a）分开，
+/// 不出现在「我的下载」列表、不计入下载占用；只保留一集，切集后清理旧的。
+func precacheDir() -> URL {
+    let dir = documentsDir().appendingPathComponent("Precache", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+}
+func precacheFileURL(bookId: String, chapterId: Int) -> URL {
+    precacheDir().appendingPathComponent(localFileURL(bookId: bookId, chapterId: chapterId).lastPathComponent)
+}
+/// 清理预缓存，只保留 keep 指定的文件（nil=全清）
+func cleanupPrecache(keeping keep: URL? = nil) {
+    let fm = FileManager.default
+    let files = (try? fm.contentsOfDirectory(atPath: precacheDir().path)) ?? []
+    for name in files {
+        let url = precacheDir().appendingPathComponent(name)
+        if let keep, url.path == keep.path { continue }
+        try? fm.removeItem(at: url)
+    }
+}
 
 // MARK: - Cover image cache / downsampling / dominant color
 
@@ -960,6 +1027,7 @@ func extractDominantColor(from image: UIImage) -> CoverRGB? {
 // MARK: - Store
 
 final class Store: ObservableObject {
+    static let shared = Store() // 小组件意图后台唤醒与界面共用同一实例
     @Published var shelf: [Book] = [] { didSet { save(shelf, "shelf") } }
     @Published var history: [HistoryItem] = [] { didSet { save(history, "history") } }
     @Published var sourceName: String = UserDefaults.standard.string(forKey: "sourceName") ?? "未导入源" {
@@ -1088,6 +1156,12 @@ final class Store: ObservableObject {
     @Published var autoResumeOnLaunch: Bool = UserDefaults.standard.bool(forKey: "autoResumeOnLaunch") {
         didSet { UserDefaults.standard.set(autoResumeOnLaunch, forKey: "autoResumeOnLaunch") }
     }
+    /// 本集快结束时提前缓存下一集（默认开）：剩余约 60 秒且进度过 90% 时
+    /// 后台下载下一集到预缓存，切集直接播本地文件，弱网不断播。
+    @Published var preloadNextEnabled: Bool =
+        UserDefaults.standard.object(forKey: "preloadNextEnabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(preloadNextEnabled, forKey: "preloadNextEnabled") }
+    }
     /// 实时活动（灵动岛/锁屏卡片，默认开）：点按跳回听书，弥补重签后系统
     /// 「正在播放」点灵动岛无法跳转。关掉立即结束已有活动且播放不再启动。
     @Published var liveActivityEnabled: Bool =
@@ -1206,6 +1280,7 @@ final class Store: ObservableObject {
         var fontSizeLevel: Int?
         var autoResumeOnLaunch: Bool?
         var liveActivityEnabled: Bool?
+        var preloadNextEnabled: Bool?
     }
     struct BackupResume: Codable {
         var book: Book?
@@ -1257,7 +1332,7 @@ final class Store: ObservableObject {
                 showEpisodeInNowPlaying: showEpisodeInNowPlaying,
                 downloadWiFiOnly: downloadWiFiOnly, appearanceMode: appearanceMode,
                 fontSizeLevel: fontSizeLevel, autoResumeOnLaunch: autoResumeOnLaunch,
-                liveActivityEnabled: liveActivityEnabled),
+                liveActivityEnabled: liveActivityEnabled, preloadNextEnabled: preloadNextEnabled),
             resume: BackupResume(
                 book: resumeBook,
                 chapterId: defaults.object(forKey: "lastChapterId") as? Int,
@@ -1330,6 +1405,7 @@ final class Store: ObservableObject {
             if let v = s.fontSizeLevel { fontSizeLevel = min(max(v, 0), 2) }
             if let v = s.autoResumeOnLaunch { autoResumeOnLaunch = v }
             if let v = s.liveActivityEnabled { liveActivityEnabled = v }
+            if let v = s.preloadNextEnabled { preloadNextEnabled = v }
         }
         if let r = backup.resume {
             let defaults = UserDefaults.standard
@@ -1374,6 +1450,7 @@ final class Store: ObservableObject {
 // MARK: - Player
 
 final class Player: ObservableObject {
+    static let shared = Player() // 小组件意图后台唤醒与界面共用同一实例
     @Published var title = ""
     @Published var playing = false
     @Published var progress: Double = 0
@@ -1405,6 +1482,8 @@ final class Player: ObservableObject {
     // 手动暂停/睡眠定时/清除源/耳机拔出都会清掉标志，绝不误恢复。
     var wasPlayingBeforeInterruption = false
     var outroTriggered = false // 本集片尾跳过只触发一次；手动拖进片尾区时置 true 表示抑制
+    var preloadTask: Task<Void, Never>? // 提前缓存下一集的后台任务
+    var preloadKey = "" // 正在/已预缓存的目标（bookId|chapterId），同一集只触发一次
     var applyDefaultRateOnLoad = false // 新播放时套用设置里的默认倍速（切下一集不重置临时倍速）
     let pathMonitor = NWPathMonitor()
     var isOnWiFi = true // 下载只用 Wi-Fi 判断（Wi-Fi/有线为 true，蜂窝为 false）
@@ -1539,6 +1618,7 @@ final class Player: ObservableObject {
     /// 清除源时立即停播并清空当前播放（迷你条随之隐藏，锁屏信息移除）。
     /// 书架/历史/下载和续播记录保留，重新导入源后可恢复。
     func stopAndClear() {
+        cancelPreload(clearFiles: true) // 清除源：取消预缓存并清掉预缓存文件
         clearAutoResumeFlags() // 清除源停播后，打断结束不要自动恢复
         saveResume()
         av?.pause()
@@ -1584,6 +1664,9 @@ final class Player: ObservableObject {
 
     func play(book: Book, chapters: [Chapter], index: Int) {
         guard store?.sourceActive == true else { return } // 未导入源不能播放
+        // 换书/新播放：旧的预缓存失效（目标集正是要播的这集则保留，load 里会用上）
+        let targetKey = chapters.indices.contains(index) ? "\(book.id)|\(chapters[index].id)" : ""
+        if preloadKey != targetKey { cancelPreload(clearFiles: false) }
         applyDefaultRateOnLoad = true // 新播放套用默认倍速
         self.book = book; self.chapters = chapters; self.index = index
         Task { await load() }
@@ -1618,10 +1701,17 @@ final class Player: ObservableObject {
             progress = 0; current = 0; duration = 0
             store?.record(book, ch)
         }
+        // 切到的不是预缓存目标集：取消在途预缓存（目标集本身则保留文件直接播）
+        let thisKey = "\(book.id)|\(ch.id)"
+        await MainActor.run { if preloadKey != thisKey { cancelPreload(clearFiles: false) } }
         let local = localFileURL(bookId: book.id, chapterId: ch.id)
+        let precached = precacheFileURL(bookId: book.id, chapterId: ch.id)
         var url: URL?
         if FileManager.default.fileExists(atPath: local.path) {
-            url = local
+            url = local // 用户主动下载优先
+        } else if FileManager.default.fileExists(atPath: precached.path) {
+            url = precached // 提前缓存的下一集：直接播本地文件，无缝切集
+            cleanupPrecache(keeping: precached) // 只留当前集这一份，旧预缓存清掉
         } else if let s = await fetchPlayURL(chapter: ch) {
             url = URL(string: s)
         }
@@ -1688,6 +1778,15 @@ final class Player: ObservableObject {
                     return
                 }
             }
+            // 提前缓存下一集：剩余约 60 秒且进度过 90%（取较晚者，短集不误触发）
+            if self.playing, self.store?.preloadNextEnabled ?? true {
+                let chDur = self.chapters.indices.contains(self.index) ? self.chapters[self.index].duration : 0
+                let effDur = (d.isFinite && d > 0) ? d : chDur
+                if effDur > 0, self.current > 5,
+                   effDur - self.current <= 60, self.current >= effDur * 0.9 {
+                    self.maybePreloadNext()
+                }
+            }
             if self.playing {
                 self.tickCount += 1
                 // 听书统计攒 5 秒再写一次，不每跳都触发 Store 全量刷新
@@ -1698,7 +1797,7 @@ final class Player: ObservableObject {
                         WidgetSync.sync(bookTitle: b.title, chapterTitle: self.title,
                                         episode: self.currentChapterId, coverURL: b.cover,
                                         playing: self.playing, current: self.current,
-                                        duration: self.duration)
+                                        duration: self.duration, rate: Double(self.rate))
                     }
                     // 不再定时刷新 Now Playing：系统会按 rate + elapsed 自行推算锁屏进度，
                     // 每 5 秒整表重写会让锁屏封面闪烁。只在播放/暂停/seek/切集/倍速时更新。
@@ -1735,6 +1834,7 @@ final class Player: ObservableObject {
         if av == nil { clearAutoResumeFlags(); resumePlay(); return }
         if playing {
             clearAutoResumeFlags() // 手动暂停后不要被打断/其他音频结束误恢复
+            cancelPreload(clearFiles: false) // 暂停取消在途预缓存（已缓存好的文件保留，恢复播放可再触发）
             av?.pause()
             playing = false
             deactivateAudioSession()
@@ -1796,6 +1896,59 @@ final class Player: ObservableObject {
                 self.sleepMinutes = 0
                 self.saveResume()
                 self.updateNowPlaying()
+            }
+        }
+    }
+    /// 取消提前缓存：在途任务取消；clearFiles 时连已缓存文件一起清（关开关/清源）。
+    /// 暂停/切集只取消任务不清文件，已缓存好的下一集切过去仍可直接播。
+    func cancelPreload(clearFiles: Bool) {
+        preloadTask?.cancel()
+        preloadTask = nil
+        preloadKey = ""
+        if clearFiles { cleanupPrecache() }
+    }
+    /// 本集快结束时后台提前缓存下一集整集到预缓存目录（只保留一集）。
+    /// 已下载/已预缓存/无下一集/仅 Wi-Fi 且在蜂窝时不触发；失败静默，
+    /// 正常切集仍走原流程（重新取播放地址在线播），signed URL 过期也无碍——
+    /// 缓存的是音频文件本身。m3u8 播放列表无法整集缓存，跳过。
+    func maybePreloadNext() {
+        guard store?.sourceActive == true, store?.preloadNextEnabled ?? true,
+              let book, index + 1 < chapters.count else { return }
+        let next = chapters[index + 1]
+        let key = "\(book.id)|\(next.id)"
+        guard preloadKey != key else { return } // 同一集只触发一次，失败不反复重试
+        if FileManager.default.fileExists(atPath: localFileURL(bookId: book.id, chapterId: next.id).path) { return }
+        let dest = precacheFileURL(bookId: book.id, chapterId: next.id)
+        if FileManager.default.fileExists(atPath: dest.path) { preloadKey = key; return }
+        if store?.downloadWiFiOnly == true && !isOnWiFi { return } // 尊重仅 Wi-Fi 下载
+        preloadKey = key
+        let bookId = book.id
+        preloadTask = Task { [weak self] in
+            guard let s = await fetchPlayURL(chapter: next), let url = URL(string: s),
+                  !url.path.lowercased().hasSuffix(".m3u8"),
+                  let (tmp, response) = try? await URLSession.shared.download(from: url) else { return }
+            if Task.isCancelled { try? FileManager.default.removeItem(at: tmp); return }
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                try? FileManager.default.removeItem(at: tmp); return
+            }
+            let size = ((try? FileManager.default.attributesOfItem(atPath: tmp.path))?[.size] as? NSNumber)?.intValue ?? 0
+            // 太小多半是错误页、太大不占存储（上限约 300MB），都放弃静默走原流程
+            guard size > 10_000, size < 300_000_000 else {
+                try? FileManager.default.removeItem(at: tmp); return
+            }
+            await MainActor.run {
+                guard let self, !Task.isCancelled, self.preloadKey == key,
+                      self.book?.id == bookId else {
+                    try? FileManager.default.removeItem(at: tmp); return
+                }
+                // 只保留最新一集预缓存；当前正在播的若也是预缓存文件先别删，免得影响拖动
+                let playingPrecache = precacheFileURL(bookId: bookId, chapterId: self.currentChapterId)
+                let fm = FileManager.default
+                for name in (try? fm.contentsOfDirectory(atPath: precacheDir().path)) ?? [] {
+                    let url = precacheDir().appendingPathComponent(name)
+                    if url.path != playingPrecache.path { try? fm.removeItem(at: url) }
+                }
+                try? fm.moveItem(at: tmp, to: dest)
             }
         }
     }
@@ -1939,7 +2092,7 @@ final class Player: ObservableObject {
         WidgetSync.sync(bookTitle: book.title, chapterTitle: title, episode: currentChapterId,
                         coverURL: book.cover, playing: playing,
                         current: elapsed.isFinite ? max(0, elapsed) : current,
-                        duration: dur, force: true)
+                        duration: dur, rate: Double(rate), force: true)
         // 实时活动与 Now Playing 同步更新（状态变化才真正 update，见 syncLiveActivity 节流）
         syncLiveActivity(elapsed: elapsed.isFinite ? max(0, elapsed) : current, duration: dur)
         // 封面未缓存时异步下载一次（走降采样缓存），下好后缓存 artwork 并整体更新一次
@@ -3123,6 +3276,7 @@ struct SettingsView: View {
         for name in files where name.hasSuffix(".m4a") {
             try? fm.removeItem(at: documentsDir().appendingPathComponent(name))
         }
+        cleanupPrecache() // 预缓存一并清掉
         CoverImageLoader.shared.clearCache()
         refreshSizes()
         clearMsg = "已清理下载与封面缓存（书架、历史、书源保留）"
@@ -3223,6 +3377,10 @@ struct SettingsView: View {
                         else { player.endLiveActivity() }
                     }
                 Toggle("音量均衡", isOn: $store.volumeBalance)
+                Toggle("提前缓存下一集", isOn: $store.preloadNextEnabled)
+                    .onChange(of: store.preloadNextEnabled) { _, enabled in
+                        if !enabled { player.cancelPreload(clearFiles: true) }
+                    }
             }
             Section("下载与缓存") {
                 Toggle("下载只用 Wi-Fi", isOn: $store.downloadWiFiOnly)
@@ -3491,8 +3649,8 @@ struct MiniPlayerBar: View {
 // MARK: - Root
 
 struct RootView: View {
-    @StateObject var player = Player()
-    @StateObject var store = Store()
+    @StateObject var player = Player.shared
+    @StateObject var store = Store.shared
     @State var showPlayer = false
     @State var selectedTab = 0
     @State var didLaunchResume = false
@@ -3791,15 +3949,19 @@ struct PlayerView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.top, 34)
                 // Apple Music 同款音量条：小喇叭 + 粗胶囊轨道 + 大喇叭
-                // 两侧图标与轨道统一 32pt 行高、固定宽度框内垂直居中，
-                // 图标中心与 7.5pt 轨道中心同一水平线，避免大小喇叭高低错位
+                // 两侧图标与轨道统一 32pt 行高、固定宽度框内垂直居中。
+                // 真机截图：MPVolumeView 内部 UISlider 在 32pt frame 内不垂直
+                // 居中，轨道中心比喇叭中心高约 6pt，故轨道整体 offset 下移 6pt
+                // 与喇叭中心同一水平线；offset 同步移动触控区（仍在行内中部，
+                // 不挡下方左右角按钮），拖动区域高度不变仍易点。
                 HStack(alignment: .center, spacing: 10) {
                     Image(systemName: "speaker.fill")
-                        .font(.system(size: 12))
+                        .font(.system(size: 13))
                         .frame(width: 18, height: 32, alignment: .center)
                     VolumeView().frame(height: 32)
+                        .offset(y: 6)
                     Image(systemName: "speaker.wave.3.fill")
-                        .font(.system(size: 15))
+                        .font(.system(size: 16))
                         .frame(width: 22, height: 32, alignment: .center)
                 }
                 .frame(height: 32)
