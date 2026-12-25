@@ -10,7 +10,8 @@ import AppIntents
 // 扩展进程不抢音频。
 // 数据由主 App 通过 App Group 共享 UserDefaults 同步：
 // 书名/章节名/集数/封面 URL/播放状态/进度/时长/更新时间。
-// App Group 未授权（签名未勾选）时读不到数据，显示空状态，不崩溃。
+// App Group 未授权（重签扩展拿不到权限）时共享数据读空，兜底读当前
+// 实时活动 content.state 显示；无实时活动时显示空状态，不崩溃。
 
 private let appGroupId = "group.8b9a62a8a6a3b04f.1"
 
@@ -71,8 +72,33 @@ struct TingBookProvider: TimelineProvider {
     }
 
     private func readEntry() -> TingBookEntry {
+        // 兜底：LCSign 重签后扩展可能拿不到 App Group 权限，共享数据读空；
+        // 此时改读当前实时活动的 content.state（系统代管，不依赖 App Group），
+        // 桌面/锁屏小组件共用此入口，自动同样兜底。实时活动关闭/无活动时
+        // 保持空状态。封面走 entry.coverURL 原有网络加载逻辑。
+        func liveActivityEntry() -> TingBookEntry? {
+            guard let state = Activity<TingBookActivityAttributes>.activities.first?.content.state,
+                  !state.bookTitle.isEmpty else { return nil }
+            return TingBookEntry(
+                date: Date(),
+                bookTitle: state.bookTitle,
+                chapterTitle: state.chapterTitle,
+                episode: state.episode,
+                coverURL: state.coverURL,
+                coverData: nil,
+                playing: state.isPlaying,
+                current: state.current,
+                duration: state.duration,
+                startDate: state.startDate,
+                endDate: state.endDate
+            )
+        }
         guard let d = UserDefaults(suiteName: appGroupId) else {
-            return TingBookEntry(date: Date())
+            return liveActivityEntry() ?? TingBookEntry(date: Date())
+        }
+        if (d.string(forKey: "widget.bookTitle") ?? "").isEmpty,
+           let fallback = liveActivityEntry() {
+            return fallback
         }
         let coverURL = d.string(forKey: "widget.coverURL") ?? ""
         var coverData: Data? = nil
