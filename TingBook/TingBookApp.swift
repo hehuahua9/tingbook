@@ -53,7 +53,7 @@ struct Book: Identifiable, Hashable, Codable {
         intro = try c.decodeIfPresent(String.self, forKey: .intro) ?? ""
     }
 }
-struct Chapter: Identifiable, Hashable { let id: Int; let title: String; var duration: Double = 0; var url: String = "" }
+struct Chapter: Identifiable, Hashable, Codable { let id: Int; let title: String; var duration: Double = 0; var url: String = "" }
 
 struct HistoryItem: Identifiable, Codable {
     var id: String { book.id }
@@ -834,13 +834,83 @@ func fetchSearchBooks(keyword: String) async -> [Book]? {
     guard let source = currentLegadoSource() else { return nil }
     return await RuleEngine(source: source).fetchSearch(keyword: keyword)
 }
+/// 章节列表缓存：按源（id+内容哈希）+ 书 id 隔离，内存 + 磁盘双层。
+/// 打开选集先立即显示缓存，后台静默刷新新章，不闪骨架；刷新失败保留缓存。
+enum ChapterCache {
+    struct Entry: Codable {
+        var chapters: [Chapter]
+        var intro: String
+        var savedAt: Date
+    }
+    private static var memory: [String: Entry] = [:]
+    private static let lock = NSLock()
+    private static func key(_ book: Book) -> String {
+        let sourceId = UserDefaults.standard.string(forKey: "currentSourceId") ?? ""
+        let content = UserDefaults.standard.string(forKey: "sourceContent") ?? ""
+        var hash: UInt64 = 1469598103934665603
+        for b in (sourceId + "\u{1}" + content + "\u{1}" + book.id).utf8 {
+            hash = (hash ^ UInt64(b)) &* 1099511628211
+        }
+        return String(hash, radix: 16)
+    }
+    private static var dir: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let d = base.appendingPathComponent("ChapterCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+    /// 同步读缓存（内存优先，其次磁盘）：选集页首帧就能显示，不等网络
+    static func cached(_ book: Book) -> Entry? {
+        let k = key(book)
+        lock.lock()
+        if let hit = memory[k] { lock.unlock(); return hit }
+        lock.unlock()
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent(k + ".json")),
+              let entry = try? JSONDecoder().decode(Entry.self, from: data),
+              !entry.chapters.isEmpty else { return nil }
+        lock.lock(); memory[k] = entry; lock.unlock()
+        return entry
+    }
+    static func save(_ book: Book, chapters: [Chapter], intro: String) {
+        guard !chapters.isEmpty else { return }
+        let k = key(book)
+        let entry = Entry(chapters: chapters, intro: intro, savedAt: Date())
+        lock.lock()
+        if memory.count > 30 { memory.removeAll() }
+        memory[k] = entry
+        lock.unlock()
+        // 落盘放后台，不卡界面（几千集 JSON 编码也不占主线程）
+        DispatchQueue.global(qos: .utility).async {
+            if let data = try? JSONEncoder().encode(entry) {
+                try? data.write(to: dir.appendingPathComponent(k + ".json"), options: .atomic)
+            }
+        }
+    }
+    static var cacheBytes: Int {
+        let fm = FileManager.default
+        return ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).reduce(0) { sum, name in
+            sum + (((try? fm.attributesOfItem(atPath: dir.appendingPathComponent(name).path))?[.size] as? NSNumber)?.intValue ?? 0)
+        }
+    }
+    static func clear() {
+        lock.lock(); memory.removeAll(); lock.unlock()
+        try? FileManager.default.removeItem(at: dir)
+    }
+}
 func fetchChapters(_ book: Book) async -> [Chapter] {
-    guard let source = currentLegadoSource() else { return [] }
-    return await RuleEngine(source: source).fetchChapters(book: book)
+    await fetchChaptersWithIntro(book).chapters
 }
 func fetchChaptersWithIntro(_ book: Book) async -> (chapters: [Chapter], intro: String) {
     guard let source = currentLegadoSource() else { return ([], book.intro) }
-    return await RuleEngine(source: source).fetchChaptersWithIntro(book: book)
+    // 大书几千集的目录解析（HTML/JSON 规则求值）移后台线程，不卡选集页打开动画
+    let result = await Task.detached(priority: .userInitiated) {
+        await RuleEngine(source: source).fetchChaptersWithIntro(book: book)
+    }.value
+    if !result.chapters.isEmpty {
+        ChapterCache.save(book, chapters: result.chapters, intro: result.intro)
+    }
+    return result
 }
 func fetchPlayURL(chapter: Chapter) async -> String? {
     guard let source = currentLegadoSource() else { return nil }
@@ -862,8 +932,10 @@ func localFileURL(bookId: String, chapterId: Int) -> URL {
     for b in bookId.utf8 { hash = (hash ^ UInt64(b)) &* 1099511628211 }
     return documentsDir().appendingPathComponent("\(String(hash, radix: 16))-\(chapterId).m4a")
 }
-/// 提前缓存下一集的专用子目录：与用户主动下载（Documents 根目录 .m4a）分开，
-/// 不出现在「我的下载」列表、不计入下载占用；只保留一集，切集后清理旧的。
+/// 集数缓存专用子目录（当前集边播边缓存 + 提前缓存下一集共用，统一管理）：
+/// 与用户主动下载（Documents 根目录 .m4a）分开，不出现在「我的下载」列表；
+/// 只保留当前集 + 提前缓存的下一集：听完/切走的集立即删，正在播的不删。
+/// 用户手动下载在 Documents 根目录，不受这里清理影响。
 func precacheDir() -> URL {
     let dir = documentsDir().appendingPathComponent("Precache", isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -872,7 +944,7 @@ func precacheDir() -> URL {
 func precacheFileURL(bookId: String, chapterId: Int) -> URL {
     precacheDir().appendingPathComponent(localFileURL(bookId: bookId, chapterId: chapterId).lastPathComponent)
 }
-/// 清理预缓存，只保留 keep 指定的文件（nil=全清）
+/// 清理集数缓存，只保留 keep 指定的文件（nil=全清；设置清缓存/清源时用）
 func cleanupPrecache(keeping keep: URL? = nil) {
     let fm = FileManager.default
     let files = (try? fm.contentsOfDirectory(atPath: precacheDir().path)) ?? []
@@ -882,39 +954,123 @@ func cleanupPrecache(keeping keep: URL? = nil) {
         try? fm.removeItem(at: url)
     }
 }
+/// 集数缓存占用字节数（设置「下载占用」包含它）
+func precacheBytes() -> Int {
+    let fm = FileManager.default
+    let files = (try? fm.contentsOfDirectory(atPath: precacheDir().path)) ?? []
+    return files.reduce(0) { sum, name in
+        let attrs = try? fm.attributesOfItem(atPath: precacheDir().appendingPathComponent(name).path)
+        return sum + ((attrs?[.size] as? NSNumber)?.intValue ?? 0)
+    }
+}
+/// 集数缓存清理：只保留 protected 指定的文件（当前集 + 提前缓存的下一集），
+/// 其余（听完/切走的集、旧书的缓存）立即删除，不再按最近几集保留。
+func prunePrecache(protected: [URL] = []) {
+    let fm = FileManager.default
+    let keepPaths = Set(protected.map(\.path))
+    let files = (try? fm.contentsOfDirectory(atPath: precacheDir().path)) ?? []
+    for name in files {
+        let url = precacheDir().appendingPathComponent(name)
+        if keepPaths.contains(url.path) { continue }
+        try? fm.removeItem(at: url)
+    }
+}
+/// 删除某一集的缓存文件（播完停播时删刚听完的这集；手动下载不在此目录，不受影响）
+func deletePrecache(bookId: String, chapterId: Int) {
+    try? FileManager.default.removeItem(at: precacheFileURL(bookId: bookId, chapterId: chapterId))
+}
 
 // MARK: - Cover image cache / downsampling / dominant color
 
 /// 封面图缓存 + 降采样：列表小图只解码小尺寸，避免大图反复解码卡顿
-final class CoverImageLoader {
+final class CoverImageLoader: @unchecked Sendable { // NSCache+锁保护，可跨任务预下载封面
     static let shared = CoverImageLoader()
     private let cache = NSCache<NSString, UIImage>()
+    /// 封面磁盘缓存目录（Caches 下，系统可清理）：冷启动先读本地封面立即显示，
+    /// 不等网络，避免迷你播放条/书单封面先灰后出图闪烁。
+    private var diskDir: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("CoverCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+    private func diskURL(_ urlString: String) -> URL {
+        var hash: UInt64 = 1469598103934665603
+        for b in urlString.utf8 { hash = (hash ^ UInt64(b)) &* 1099511628211 }
+        return diskDir.appendingPathComponent(String(hash, radix: 16))
+    }
     private var trackedBytes: [String: Int] = [:]
     private let lock = NSLock()
     /// 封面缓存占用（内存缓存估算 + URLCache 磁盘缓存）
     var cacheBytes: Int {
         lock.lock(); let mem = trackedBytes.values.reduce(0, +); lock.unlock()
-        return mem + URLCache.shared.currentDiskUsage
+        var disk = 0
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: diskDir.path)) ?? [] {
+            let path = diskDir.appendingPathComponent(name).path
+            disk += ((try? fm.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.intValue ?? 0
+        }
+        return mem + disk + URLCache.shared.currentDiskUsage
     }
     func clearCache() {
         cache.removeAllObjects()
         lock.lock(); trackedBytes = [:]; lock.unlock()
         URLCache.shared.removeAllCachedResponses()
+        try? FileManager.default.removeItem(at: diskDir)
     }
     func cached(_ urlString: String, maxPixel: Int) -> UIImage? {
-        cache.object(forKey: "\(urlString)#\(maxPixel)" as NSString)
+        if let hit = cache.object(forKey: "\(urlString)#\(maxPixel)" as NSString) { return hit }
+        // 冷启动内存缓存为空：同步读磁盘封面（小图降采样很快），首帧就有图
+        guard !urlString.isEmpty, maxPixel <= 200,
+              let data = try? Data(contentsOf: diskURL(urlString)),
+              let img = Self.downsample(data, maxPixel: maxPixel) else { return nil }
+        cache.setObject(img, forKey: "\(urlString)#\(maxPixel)" as NSString)
+        return img
     }
     func image(_ urlString: String, maxPixel: Int) async -> UIImage? {
         if let hit = cached(urlString, maxPixel: maxPixel) { return hit }
-        guard let url = URL(string: urlString), !urlString.isEmpty,
+        guard !urlString.isEmpty else { return nil }
+        // 先查磁盘缓存（大图也走这里，异步读不卡主线程），有就直接用不发网络请求
+        if let data = try? Data(contentsOf: diskURL(urlString)),
+           let img = await Task.detached(priority: .userInitiated, operation: { Self.downsample(data, maxPixel: maxPixel) }).value {
+            cache.setObject(img, forKey: "\(urlString)#\(maxPixel)" as NSString)
+            return img
+        }
+        guard let url = URL(string: urlString),
               let (data, _) = try? await URLSession.shared.data(from: url),
               let img = await Task.detached(priority: .userInitiated, operation: { Self.downsample(data, maxPixel: maxPixel) }).value else { return nil }
+        try? data.write(to: diskURL(urlString), options: .atomic) // 落盘供下次冷启动立即显示
         let key = "\(urlString)#\(maxPixel)"
         cache.setObject(img, forKey: key as NSString)
         if let cg = img.cgImage {
             lock.lock(); trackedBytes[key] = cg.width * cg.height * 4; lock.unlock()
         }
         return img
+    }
+    /// 预下载封面到磁盘缓存（书架封面）：已有内存/磁盘缓存的跳过，
+    /// 最多 4 路并发，失败静默；下次打开书架封面首帧直接显示不重新加载。
+    func prefetch(_ urlStrings: [String], maxPixel: Int = 160) {
+        var seen = Set<String>()
+        let todo = urlStrings.filter { u in
+            guard !u.isEmpty, seen.insert(u).inserted else { return false }
+            if cache.object(forKey: "\(u)#\(maxPixel)" as NSString) != nil { return false }
+            return !FileManager.default.fileExists(atPath: diskURL(u).path)
+        }
+        guard !todo.isEmpty else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            await withTaskGroup(of: Void.self) { group in
+                var next = 0
+                func addNext() {
+                    guard next < todo.count else { return }
+                    let u = todo[next]; next += 1
+                    group.addTask { _ = await self.image(u, maxPixel: maxPixel) }
+                }
+                for _ in 0..<min(4, todo.count) { addNext() }
+                for await _ in group { addNext() }
+            }
+        }
     }
     static func downsample(_ data: Data, maxPixel: Int) -> UIImage? {
         let opts = [kCGImageSourceShouldCache: false] as CFDictionary
@@ -932,6 +1088,12 @@ struct CoverImage: View {
     let url: String
     var maxPixel: Int = 200
     @State var image: UIImage?
+    init(url: String, maxPixel: Int = 200) {
+        self.url = url
+        self.maxPixel = maxPixel
+        // 首帧直接用内存/磁盘缓存封面，不先灰一块再出图
+        _image = State(initialValue: CoverImageLoader.shared.cached(url, maxPixel: maxPixel))
+    }
     var body: some View {
         Group {
             if let image {
@@ -1014,6 +1176,51 @@ final class Store: ObservableObject {
             cachedExploreCategories = LegadoSource.parse(sourceContent)?.explore ?? []
         }
         return cachedExploreCategories
+    }
+    /// 首页推荐缓存：按源隔离持久化上次书单+分类，冷启动立即显示缓存、
+    /// 后台静默刷新，不闪骨架屏/空白；切源只读该源自己的缓存，源内容变了失效。
+    struct RecommendCacheEntry: Codable {
+        var sourceId: String
+        var sourceHash: String
+        var category: String
+        var template: String
+        var books: [Book]
+    }
+    private var sourceContentHash: String {
+        var hash: UInt64 = 1469598103934665603
+        for b in sourceContent.utf8 { hash = (hash ^ UInt64(b)) &* 1099511628211 }
+        return String(hash, radix: 16)
+    }
+    private var recommendCacheMemoKey = ""
+    private var recommendCacheMemo: RecommendCacheEntry?
+    func cachedRecommend() -> RecommendCacheEntry? {
+        let memoKey = "\(currentSourceId)|\(sourceContentHash)"
+        if recommendCacheMemoKey == memoKey { return recommendCacheMemo }
+        defer { recommendCacheMemoKey = memoKey }
+        guard sourceActive, !currentSourceId.isEmpty,
+              let d = UserDefaults.standard.data(forKey: "recommendCache"),
+              let map = try? JSONDecoder().decode([String: RecommendCacheEntry].self, from: d),
+              let entry = map[currentSourceId],
+              entry.sourceHash == sourceContentHash,
+              !entry.books.isEmpty,
+              exploreCategories.contains(where: { $0.0 == entry.category && $0.1 == entry.template })
+        else { recommendCacheMemo = nil; return nil }
+        recommendCacheMemo = entry
+        return entry
+    }
+    func saveRecommendCache(category: String, template: String, books: [Book]) {
+        guard sourceActive, !currentSourceId.isEmpty, !books.isEmpty else { return }
+        var map: [String: RecommendCacheEntry] = [:]
+        if let d = UserDefaults.standard.data(forKey: "recommendCache"),
+           let old = try? JSONDecoder().decode([String: RecommendCacheEntry].self, from: d) { map = old }
+        map[currentSourceId] = RecommendCacheEntry(
+            sourceId: currentSourceId, sourceHash: sourceContentHash,
+            category: category, template: template, books: Array(books.prefix(50)))
+        if let d = try? JSONEncoder().encode(map) {
+            UserDefaults.standard.set(d, forKey: "recommendCache")
+        }
+        recommendCacheMemoKey = "\(currentSourceId)|\(sourceContentHash)"
+        recommendCacheMemo = map[currentSourceId]
     }
     /// 把当前源同步到镜像（无当前源/格式不对时清空镜像，回到未导入状态）
     func syncCurrentMirror() {
@@ -1438,6 +1645,8 @@ final class Player: ObservableObject {
     var outroTriggered = false // 本集片尾跳过只触发一次；手动拖进片尾区时置 true 表示抑制
     var preloadTask: Task<Void, Never>? // 提前缓存下一集的后台任务
     var preloadKey = "" // 正在/已预缓存的目标（bookId|chapterId），同一集只触发一次
+    var currentCacheTask: Task<Void, Never>? // 当前集边播边缓存的后台任务
+    var currentCacheKey = "" // 正在/已缓存的当前集（bookId|chapterId），同一集只触发一次
     var applyDefaultRateOnLoad = false // 新播放时套用设置里的默认倍速（切下一集不重置临时倍速）
     let pathMonitor = NWPathMonitor()
     var isOnWiFi = true // 下载只用 Wi-Fi 判断（Wi-Fi/有线为 true，蜂窝为 false）
@@ -1445,6 +1654,18 @@ final class Player: ObservableObject {
     var audioObservers: [NSObjectProtocol] = []
 
     init() {
+        // 冷启动同步恢复续播快照（书/集/进度/总时长）：迷你播放条首帧就显示，
+        // 不等 onAppear、不等网络；点播放才真正加载音频。未导入源时 Root 不显示迷你条。
+        if let d = UserDefaults.standard.data(forKey: "lastBook"),
+           let b = try? JSONDecoder().decode(Book.self, from: d) {
+            book = b
+            title = UserDefaults.standard.string(forKey: "lastChapterTitle") ?? ""
+            currentChapterId = UserDefaults.standard.integer(forKey: "lastChapterId")
+            resumePosition = UserDefaults.standard.double(forKey: "lastPosition")
+            current = resumePosition
+            duration = UserDefaults.standard.double(forKey: "lastDuration")
+            progress = duration > 0 ? min(max(current / duration, 0), 1) : 0
+        }
         let savedRate = UserDefaults.standard.double(forKey: "defaultRate")
         if savedRate > 0 { rate = Float(savedRate) } // 启动默认倍速
         pathMonitor.pathUpdateHandler = { [weak self] path in
@@ -1568,7 +1789,8 @@ final class Player: ObservableObject {
     /// 清除源时立即停播并清空当前播放（迷你条随之隐藏，锁屏信息移除）。
     /// 书架/历史/下载和续播记录保留，重新导入源后可恢复。
     func stopAndClear() {
-        cancelPreload(clearFiles: true) // 清除源：取消预缓存并清掉预缓存文件
+        cancelPreload(clearFiles: true) // 清除源：取消预缓存并清掉集数缓存文件
+        cancelCurrentCache()
         clearAutoResumeFlags() // 清除源停播后，打断结束不要自动恢复
         saveResume()
         av?.pause()
@@ -1599,6 +1821,8 @@ final class Player: ObservableObject {
         currentChapterId = UserDefaults.standard.integer(forKey: "lastChapterId")
         resumePosition = UserDefaults.standard.double(forKey: "lastPosition")
         current = resumePosition
+        duration = UserDefaults.standard.double(forKey: "lastDuration")
+        progress = duration > 0 ? min(max(current / duration, 0), 1) : 0
     }
     private var lastSavedResumeBook: Book?
     func saveResume() {
@@ -1610,6 +1834,7 @@ final class Player: ObservableObject {
         UserDefaults.standard.set(currentChapterId, forKey: "lastChapterId")
         UserDefaults.standard.set(title, forKey: "lastChapterTitle")
         UserDefaults.standard.set(current, forKey: "lastPosition")
+        if duration > 0 { UserDefaults.standard.set(duration, forKey: "lastDuration") }
     }
 
     func play(book: Book, chapters: [Chapter], index: Int) {
@@ -1648,20 +1873,32 @@ final class Player: ObservableObject {
         await MainActor.run {
             title = ch.title
             currentChapterId = ch.id
-            progress = 0; current = 0; duration = 0
+            // 总时长先用章节自带时长、进度先定位续播位置，不等音频流加载完才显示
+            duration = ch.duration
+            if savedBookId == book.id && savedChapterId == ch.id && savedPosition > 5 {
+                current = savedPosition
+            } else {
+                current = 0
+            }
+            progress = duration > 0 ? min(max(current / duration, 0), 1) : 0
             store?.record(book, ch)
         }
         // 切到的不是预缓存目标集：取消在途预缓存（目标集本身则保留文件直接播）
         let thisKey = "\(book.id)|\(ch.id)"
-        await MainActor.run { if preloadKey != thisKey { cancelPreload(clearFiles: false) } }
+        await MainActor.run {
+            if preloadKey != thisKey { cancelPreload(clearFiles: false) }
+            if currentCacheKey != thisKey { cancelCurrentCache() } // 切走的集不再缓存
+            // 听过的缓存及时删：只留新当前集 + 它的下一集，刚听完/切走的集立即清掉
+            pruneEpisodeCache()
+        }
         let local = localFileURL(bookId: book.id, chapterId: ch.id)
         let precached = precacheFileURL(bookId: book.id, chapterId: ch.id)
         var url: URL?
         if FileManager.default.fileExists(atPath: local.path) {
             url = local // 用户主动下载优先
         } else if FileManager.default.fileExists(atPath: precached.path) {
-            url = precached // 提前缓存的下一集：直接播本地文件，无缝切集
-            cleanupPrecache(keeping: precached) // 只留当前集这一份，旧预缓存清掉
+            url = precached // 本集已缓存（当前集缓存/提前缓存）：直接播本地，不重新加载
+            pruneEpisodeCache() // 只留当前集 + 下一集，其余听过的缓存删掉
         } else if let s = await fetchPlayURL(chapter: ch) {
             url = URL(string: s)
         }
@@ -1693,6 +1930,11 @@ final class Player: ObservableObject {
             saveResume()
             updateNowPlaying()
             startTimer()
+            // 当前集边播边缓存：在线播的这一集后台整集下载到集数缓存，
+            // 重开 App/续播直接播本地文件，不用每次重新加载。
+            if !playURL.isFileURL {
+                cacheCurrentEpisode(book: book, chapter: ch, remoteURL: playURL)
+            }
             NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: nil)
             NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: av?.currentItem, queue: .main) { [weak self] _ in
                 self?.handleEnded()
@@ -1711,7 +1953,7 @@ final class Player: ObservableObject {
                 let hadDuration = self.duration > 0
                 if abs(d - self.duration) > 0.01 { self.duration = d }
                 // 总时长刚拿到时补更新一次锁屏（之后靠系统推算，不再定时刷新）
-                if !hadDuration { self.updateNowPlaying() }
+                if !hadDuration { self.updateNowPlaying(); self.saveResume() }
                 let p = self.current / d
                 if abs(p - self.progress) > 0.0005 { self.progress = p }
             }
@@ -1750,7 +1992,13 @@ final class Player: ObservableObject {
         }
     }
     func handleEnded() {
+        // 本集已听完：先记下，停播分支立即删它的缓存；切下一集分支由 load() 清理
+        let finishedBookId = book?.id
+        let finishedChapterId = currentChapterId
         if sleepMinutes == -1 {
+            if let finishedBookId, finishedChapterId > 0 {
+                deletePrecache(bookId: finishedBookId, chapterId: finishedChapterId)
+            }
             clearAutoResumeFlags() // 定时到点停播后不要被打断结束误恢复
             sleepMinutes = 0
             playing = false
@@ -1762,7 +2010,10 @@ final class Player: ObservableObject {
         if index + 1 < chapters.count {
             next()
         } else {
-            // 没有下一集：停播（自然播完/片尾跳过到最后一集都走这里）
+            // 没有下一集：停播并删掉刚听完这集的缓存（自然播完/片尾跳过到最后一集都走这里）
+            if let finishedBookId, finishedChapterId > 0 {
+                deletePrecache(bookId: finishedBookId, chapterId: finishedChapterId)
+            }
             clearAutoResumeFlags()
             av?.pause()
             playing = false
@@ -1849,7 +2100,67 @@ final class Player: ObservableObject {
         preloadKey = ""
         if clearFiles { cleanupPrecache() }
     }
-    /// 本集快结束时后台提前缓存下一集整集到预缓存目录（只保留一集）。
+    func cancelCurrentCache() {
+        currentCacheTask?.cancel()
+        currentCacheTask = nil
+        currentCacheKey = ""
+    }
+    /// 集数缓存只留当前集 + 下一集（提前缓存目标）：听完自动切集、手动切集/换书后
+    /// 立即删掉之前听过的集缓存。正在播的当前集不删；手动下载不在缓存目录，不受影响。
+    func pruneEpisodeCache(extraKeep: [URL] = []) {
+        guard let book else { prunePrecache(protected: extraKeep); return }
+        var keep = extraKeep
+        if currentChapterId > 0 {
+            keep.append(precacheFileURL(bookId: book.id, chapterId: currentChapterId))
+        }
+        if chapters.indices.contains(index + 1) {
+            keep.append(precacheFileURL(bookId: book.id, chapterId: chapters[index + 1].id))
+        }
+        prunePrecache(protected: keep)
+    }
+    /// 把一集音频整集下载到集数缓存（当前集缓存与提前缓存下一集共用）。
+    /// m3u8/非 2xx/太小（错误页）/太大（约 300MB）都放弃并返回 false，静默走在线播。
+    func downloadEpisodeToCache(remoteURL: URL, dest: URL) async -> Bool {
+        guard !remoteURL.path.lowercased().hasSuffix(".m3u8"),
+              let (tmp, response) = try? await URLSession.shared.download(from: remoteURL) else { return false }
+        if Task.isCancelled { try? FileManager.default.removeItem(at: tmp); return false }
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            try? FileManager.default.removeItem(at: tmp); return false
+        }
+        let size = ((try? FileManager.default.attributesOfItem(atPath: tmp.path))?[.size] as? NSNumber)?.intValue ?? 0
+        guard size > 10_000, size < 300_000_000 else {
+            try? FileManager.default.removeItem(at: tmp); return false
+        }
+        let fm = FileManager.default
+        try? fm.removeItem(at: dest)
+        return (try? fm.moveItem(at: tmp, to: dest)) != nil
+    }
+    /// 当前集边播边缓存：复用本次播放已取到的地址后台下载，不重复取播放地址、
+    /// 不影响正在播的流；已下载/已缓存不重复下；尊重仅 Wi-Fi 下载；失败静默，
+    /// 下次仍在线播。缓存完成后只留当前集 + 下一集，正在播的这集不删。
+    func cacheCurrentEpisode(book: Book, chapter: Chapter, remoteURL: URL) {
+        guard store?.sourceActive == true else { return }
+        let key = "\(book.id)|\(chapter.id)"
+        guard currentCacheKey != key else { return } // 同一集只触发一次，失败不反复重试
+        if FileManager.default.fileExists(atPath: localFileURL(bookId: book.id, chapterId: chapter.id).path) { return }
+        let dest = precacheFileURL(bookId: book.id, chapterId: chapter.id)
+        if FileManager.default.fileExists(atPath: dest.path) { currentCacheKey = key; return }
+        if store?.downloadWiFiOnly == true && !isOnWiFi { return }
+        currentCacheKey = key
+        currentCacheTask = Task { [weak self] in
+            // 稍等几秒再下，让播放先稳定起播，避免和流抢带宽
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            guard await self?.downloadEpisodeToCache(remoteURL: remoteURL, dest: dest) == true else { return }
+            await MainActor.run {
+                guard let self else { return }
+                // 已切走才写完的旧集缓存：按当前集 + 下一集清理，听过的立即删
+                guard self.currentCacheKey == key else { self.pruneEpisodeCache(); return }
+                self.pruneEpisodeCache(extraKeep: [dest])
+            }
+        }
+    }
+    /// 本集快结束时后台提前缓存下一集整集到集数缓存（缓存只留当前集 + 下一集）。
     /// 已下载/已预缓存/无下一集/仅 Wi-Fi 且在蜂窝时不触发；失败静默，
     /// 正常切集仍走原流程（重新取播放地址在线播），signed URL 过期也无碍——
     /// 缓存的是音频文件本身。m3u8 播放列表无法整集缓存，跳过。
@@ -1866,31 +2177,15 @@ final class Player: ObservableObject {
         preloadKey = key
         let bookId = book.id
         preloadTask = Task { [weak self] in
-            guard let s = await fetchPlayURL(chapter: next), let url = URL(string: s),
-                  !url.path.lowercased().hasSuffix(".m3u8"),
-                  let (tmp, response) = try? await URLSession.shared.download(from: url) else { return }
-            if Task.isCancelled { try? FileManager.default.removeItem(at: tmp); return }
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                try? FileManager.default.removeItem(at: tmp); return
-            }
-            let size = ((try? FileManager.default.attributesOfItem(atPath: tmp.path))?[.size] as? NSNumber)?.intValue ?? 0
-            // 太小多半是错误页、太大不占存储（上限约 300MB），都放弃静默走原流程
-            guard size > 10_000, size < 300_000_000 else {
-                try? FileManager.default.removeItem(at: tmp); return
-            }
+            guard let s = await fetchPlayURL(chapter: next), let url = URL(string: s) else { return }
+            guard await self?.downloadEpisodeToCache(remoteURL: url, dest: dest) == true else { return }
             await MainActor.run {
-                guard let self, !Task.isCancelled, self.preloadKey == key,
-                      self.book?.id == bookId else {
-                    try? FileManager.default.removeItem(at: tmp); return
-                }
-                // 只保留最新一集预缓存；当前正在播的若也是预缓存文件先别删，免得影响拖动
-                let playingPrecache = precacheFileURL(bookId: bookId, chapterId: self.currentChapterId)
-                let fm = FileManager.default
-                for name in (try? fm.contentsOfDirectory(atPath: precacheDir().path)) ?? [] {
-                    let url = precacheDir().appendingPathComponent(name)
-                    if url.path != playingPrecache.path { try? fm.removeItem(at: url) }
-                }
-                try? fm.moveItem(at: tmp, to: dest)
+                guard let self else { return }
+                // 已切走才写完的预缓存：按新当前集 + 下一集清理，不留听过的
+                guard !Task.isCancelled, self.preloadKey == key,
+                      self.book?.id == bookId else { self.pruneEpisodeCache(); return }
+                // 只留正在播的当前集与刚预缓存好的下一集
+                self.pruneEpisodeCache(extraKeep: [dest])
             }
         }
     }
@@ -2477,6 +2772,16 @@ struct RecommendView: View {
     @State var showSourceManage = false
     @State var showSearchResults = false
     @State var searchKeyword = ""
+    @State var didSilentRefreshKey = ""
+    init(player: Player, store: Store) {
+        _player = ObservedObject(wrappedValue: player)
+        _store = ObservedObject(wrappedValue: store)
+        // 冷启动首帧直接显示上次缓存书单+分类（按源隔离），后台再静默刷新
+        if let cache = store.cachedRecommend() {
+            _books = State(initialValue: cache.books)
+            _selectedCategory = State(initialValue: cache.category)
+        }
+    }
     let hotWords = ["三体", "盗墓笔记", "鬼吹灯", "凡人修仙传", "斗破苍穹", "庆余年", "雪中悍刀行", "诡秘之主"]
     /// 推荐分类完全来自导入源的 exploreUrl；源里没写分类就只显示搜索
     var categories: [(String, String)] { store.exploreCategories }
@@ -2559,10 +2864,31 @@ struct RecommendView: View {
                     .opacity(keyword.trimmingCharacters(in: .whitespaces).isEmpty ? 0.55 : 1)
                     .animation(.spring(response: 0.3, dampingFraction: 0.85), value: keyword.isEmpty)
                 }
-                // 搜索联想下拉：本地历史 + 推荐书名 + 热门词匹配（本地联想，不请求接口）
-                if searchFocused && !suggestions.isEmpty {
+                // 搜索下拉：点搜索框聚焦时显示（不再常驻占推荐页）——
+                // 关键词为空显示搜索历史（带清空），输入后显示联想词（历史+推荐书名+热门词）；
+                // 失焦/点选搜索后收起，点历史词直接搜索跳二级页。
+                if searchFocused && (keyword.trimmingCharacters(in: .whitespaces).isEmpty
+                                      ? !store.searchHistory.isEmpty : !suggestions.isEmpty) {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(suggestions, id: \.self) { s in
+                        if keyword.trimmingCharacters(in: .whitespaces).isEmpty {
+                            HStack {
+                                Text("搜索历史").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                                Spacer()
+                                Button {
+                                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { store.searchHistory = [] }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "trash").font(.caption)
+                                        Text("清空").font(.caption)
+                                    }
+                                    .foregroundStyle(.secondary)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(PressScaleButtonStyle())
+                            }
+                            .padding(.top, 12).padding(.horizontal, 14).padding(.bottom, 2)
+                        }
+                        ForEach(keyword.trimmingCharacters(in: .whitespaces).isEmpty ? store.searchHistory : suggestions, id: \.self) { s in
                             Button { startSearch(s) } label: {
                                 HStack(spacing: 10) {
                                     Image(systemName: store.searchHistory.contains(s) ? "clock" : "magnifyingglass")
@@ -2575,7 +2901,7 @@ struct RecommendView: View {
                                 .padding(.vertical, 11).padding(.horizontal, 14)
                                 .contentShape(Rectangle())
                             }.buttonStyle(.plain)
-                            if s != suggestions.last { Divider().opacity(0.5).padding(.leading, 42) }
+                            if s != (keyword.trimmingCharacters(in: .whitespaces).isEmpty ? store.searchHistory : suggestions).last { Divider().opacity(0.5).padding(.leading, 42) }
                         }
                     }
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -2587,34 +2913,6 @@ struct RecommendView: View {
                     .transition(.opacity.combined(with: .move(edge: .top))
                         .combined(with: .scale(scale: 0.98, anchor: .top)))
                 }
-                if !store.searchHistory.isEmpty {
-                    HStack {
-                        Text("搜索历史").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                        Spacer()
-                        Button {
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { store.searchHistory = [] }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "trash").font(.caption)
-                                Text("清空").font(.caption)
-                            }
-                            .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(PressScaleButtonStyle())
-                    }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "clock").font(.caption).foregroundStyle(.secondary)
-                            ForEach(store.searchHistory, id: \.self) { kw in
-                                Button { startSearch(kw) } label: {
-                                    Text(kw).font(.caption).foregroundStyle(.primary).lineLimit(1)
-                                        .padding(.horizontal, 11).padding(.vertical, 6)
-                                        .background(Color(.secondarySystemFill), in: Capsule())
-                                }.buttonStyle(PressScaleButtonStyle())
-                            }
-                        }
-                    }
-                }
                 if !categories.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -2622,7 +2920,7 @@ struct RecommendView: View {
                             Button {
                                 searchFocused = false; dismissKeyboard()
                                 withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { selectedCategory = categories[i].0 }
-                                Task { await loadCategory(categories[i].1) }
+                                Task { await loadCategory(categories[i].0, categories[i].1) }
                             } label: {
                                 Text(categories[i].0)
                                     .font(.subheadline.weight(selectedCategory == categories[i].0 ? .semibold : .regular))
@@ -2658,6 +2956,8 @@ struct RecommendView: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 16)
             .animation(.spring(response: 0.4, dampingFraction: 0.88), value: suggestions)
+            .animation(.spring(response: 0.4, dampingFraction: 0.88), value: searchFocused)
+            .animation(.spring(response: 0.4, dampingFraction: 0.88), value: store.searchHistory)
             .animation(.easeInOut(duration: 0.3), value: loading)
             .navigationBarHidden(true)
             .navigationDestination(for: Book.self) { b in ChapterView(book: b, player: player, store: store) }
@@ -2665,17 +2965,33 @@ struct RecommendView: View {
                 SearchResultsView(initialKeyword: searchKeyword, player: player, store: store)
             }
             .task {
-                if store.sourceActive && books.isEmpty, let first = categories.first {
-                    if !categories.contains(where: { $0.0 == selectedCategory }) { selectedCategory = first.0 }
-                    await loadCategory(first.1)
-                }
+                // 冷启动：已有缓存先显示，只后台静默刷新一次（同源同分类不重复请求）；
+                // 无缓存才走骨架屏正常加载。
+                guard store.sourceActive, let first = categories.first else { return }
+                let target = categories.first(where: { $0.0 == selectedCategory }) ?? first
+                selectedCategory = target.0
+                let key = "\(store.currentSourceId)|\(target.1)"
+                guard didSilentRefreshKey != key else { return }
+                didSilentRefreshKey = key
+                await loadCategory(target.0, target.1)
             }
             .onChange(of: store.sourceContent) { _, _ in
-                // 导入/切换/清除源：旧源书单立即失效，按新源重新加载推荐
-                books = []; msg = ""; suggestions = []; loading = false
-                if store.sourceActive, let first = categories.first {
+                // 导入/切换/清除源：不显示旧源书单；新源有缓存立即显示缓存并静默刷新，
+                // 无缓存才清空走骨架屏加载。
+                msg = ""; suggestions = []; loading = false
+                guard store.sourceActive, let first = categories.first else {
+                    books = []; selectedCategory = ""; return
+                }
+                if let cache = store.cachedRecommend() {
+                    books = cache.books
+                    selectedCategory = cache.category
+                    didSilentRefreshKey = "\(store.currentSourceId)|\(cache.template)"
+                    Task { await loadCategory(cache.category, cache.template) }
+                } else {
+                    books = []
                     selectedCategory = first.0
-                    Task { await loadCategory(first.1) }
+                    didSilentRefreshKey = "\(store.currentSourceId)|\(first.1)"
+                    Task { await loadCategory(first.0, first.1) }
                 }
             }
             .sheet(isPresented: $showSourceManage) {
@@ -2720,15 +3036,28 @@ struct RecommendView: View {
         }
         return out
     }
-    func loadCategory(_ template: String) async {
+    func loadCategory(_ category: String, _ template: String) async {
         guard store.sourceActive else { return } // 未导入源不请求接口
-        loading = true
-        if let list = await fetchExploreBooks(template: template) {
-            books = list
-            msg = books.isEmpty ? "暂无书单" : ""
-        } else {
+        let sourceId = store.currentSourceId
+        let silent = !books.isEmpty // 已有缓存/书单时静默刷新：不闪骨架屏、不清空
+        if !silent { loading = true }
+        let list = await fetchExploreBooks(template: template)
+        // 请求期间切了源/分类：旧结果直接丢弃，避免串源覆盖
+        guard store.currentSourceId == sourceId, selectedCategory == category else {
+            if !silent { loading = false }
+            return
+        }
+        if let list {
+            if !list.isEmpty || !silent {
+                books = list
+                msg = books.isEmpty ? "暂无书单" : ""
+                store.saveRecommendCache(category: category, template: template, books: list)
+            }
+            // 静默刷新拿到空列表时保留缓存书单，不闪空白
+        } else if !silent {
             msg = "加载失败，检查网络"
         }
+        // 静默刷新失败保留缓存书单，不报错打扰
         loading = false
     }
     /// 搜索统一入口：记录历史后跳转二级「搜索结果」页，推荐列表/分类保持原样
@@ -3021,13 +3350,26 @@ struct ChapterView: View {
     let book: Book
     @ObservedObject var player: Player
     @ObservedObject var store: Store
-    @State var chapters: [Chapter] = []
-    @State var loadingChapters = true
+    @State var chapters: [Chapter]
+    @State var loadingChapters: Bool
     @State var showPlayer = false
     @State var appeared = false
     @State var showSourceManage = false
-    @State var intro = ""
+    @State var intro: String
     @State var introExpanded = false
+    /// 缓存写入时间：60 秒内刚刷新过就不再重复请求，避免反复进出选集页刷接口
+    let cacheSavedAt: Date?
+    init(book: Book, player: Player, store: Store) {
+        self.book = book
+        _player = ObservedObject(wrappedValue: player)
+        _store = ObservedObject(wrappedValue: store)
+        // 首帧直接用章节缓存显示选集（内存/磁盘），不等网络；无缓存才骨架加载
+        let cached = store.sourceActive ? ChapterCache.cached(book) : nil
+        _chapters = State(initialValue: cached?.chapters ?? [])
+        _loadingChapters = State(initialValue: cached == nil)
+        _intro = State(initialValue: cached?.intro ?? "")
+        cacheSavedAt = cached?.savedAt
+    }
     /// 简介：详情加载补全的优先，其次列表带来的
     var displayIntro: String { intro.isEmpty ? book.intro : intro }
     var effectiveBook: Book {
@@ -3162,12 +3504,21 @@ struct ChapterView: View {
     }
     func load() async {
         guard store.sourceActive else { loadingChapters = false; return }
-        loadingChapters = true
+        // 有缓存：已立即显示，后台静默刷新新章/集数（60 秒内刷过的不重复请求）；
+        // 无缓存：骨架加载。刷新失败/返回空时保留缓存，不闪空。
+        if !chapters.isEmpty, let savedAt = cacheSavedAt,
+           Date().timeIntervalSince(savedAt) < 60 {
+            loadingChapters = false
+            return
+        }
+        if chapters.isEmpty { loadingChapters = true }
         let result = await fetchChaptersWithIntro(book)
-        chapters = result.chapters
-        intro = result.intro
+        if !result.chapters.isEmpty {
+            chapters = result.chapters
+            if !result.intro.isEmpty { intro = result.intro }
+            store.updateKnown(bookId: book.id, count: chapters.count)
+        }
         loadingChapters = false
-        store.updateKnown(bookId: book.id, count: chapters.count)
     }
 }
 
@@ -3227,6 +3578,11 @@ struct ShelfView: View {
             }
             .navigationBarHidden(true)
             .navigationDestination(for: Book.self) { b in ChapterView(book: b, player: player, store: store) }
+            // 书架封面缓存：打开书架/书架变化时预下载全部封面到磁盘缓存（已有跳过），
+            // 封面首帧读本地缓存立即显示，不重新加载
+            .task(id: store.shelf.map { $0.cover }.joined(separator: "|")) {
+                CoverImageLoader.shared.prefetch(store.shelf.map { $0.cover }, maxPixel: 160)
+            }
             .overlay {
                 if store.shelf.isEmpty {
                     VStack(spacing: 14) {
@@ -3273,7 +3629,8 @@ struct SettingsView: View {
             let attrs = try? fm.attributesOfItem(atPath: documentsDir().appendingPathComponent(name).path)
             return sum + ((attrs?[.size] as? NSNumber)?.intValue ?? 0)
         }
-        coverBytes = CoverImageLoader.shared.cacheBytes
+        downloadBytes += precacheBytes() // 集数缓存（当前集/下一集）计入下载占用
+        coverBytes = CoverImageLoader.shared.cacheBytes + ChapterCache.cacheBytes // 含章节列表缓存
     }
     func clearCache() {
         let fm = FileManager.default
@@ -3281,8 +3638,11 @@ struct SettingsView: View {
         for name in files where name.hasSuffix(".m4a") {
             try? fm.removeItem(at: documentsDir().appendingPathComponent(name))
         }
-        cleanupPrecache() // 预缓存一并清掉
+        cleanupPrecache() // 集数缓存（当前集/下一集）一并清掉
+        player.cancelCurrentCache()
+        player.cancelPreload(clearFiles: false) // 在途任务一并取消，免得清完又写回
         CoverImageLoader.shared.clearCache()
+        ChapterCache.clear() // 章节列表缓存一并清掉
         refreshSizes()
         clearMsg = "已清理下载与封面缓存（书架、历史、书源保留）"
     }
@@ -3378,7 +3738,7 @@ struct SettingsView: View {
                 Toggle("音量均衡", isOn: $store.volumeBalance)
                 Toggle("提前缓存下一集", isOn: $store.preloadNextEnabled)
                     .onChange(of: store.preloadNextEnabled) { _, enabled in
-                        if !enabled { player.cancelPreload(clearFiles: true) }
+                        if !enabled { player.cancelPreload(clearFiles: false) } // 只停预缓存任务，已缓存的当前集/下一集保留，听过的照常删
                     }
             }
             Section("下载与缓存") {
@@ -3444,7 +3804,7 @@ struct SettingsView: View {
             Button("清除", role: .destructive) { store.searchHistory = [] }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将清除全部 \(store.searchHistory.count) 条搜索历史，推荐页联想和历史标签同步消失。")
+            Text("将清除全部 \(store.searchHistory.count) 条搜索历史，推荐页搜索下拉同步消失。")
         }
         .alert("导入备份并覆盖？", isPresented: $showImportConfirm) {
             Button("覆盖恢复", role: .destructive) { applyPendingBackup() }
@@ -3701,6 +4061,8 @@ struct RootView: View {
         .animation(.spring(response: 0.5, dampingFraction: 0.85), value: player.hasContent)
         .onAppear {
             player.store = store
+            // 启动即预下载书架全部封面到磁盘缓存，打开书架封面立即显示
+            CoverImageLoader.shared.prefetch(store.shelf.map { $0.cover }, maxPixel: 160)
             if store.sourceActive { player.restoreFromStore() } // 未导入不自动恢复
             // 设置-启动自动续播：仅启动时一次，有源且有续播记录才自动播放
             if !didLaunchResume {
@@ -4136,8 +4498,26 @@ struct PlayerView: View {
                     }
                 }
                 .task {
-                    if player.chapters.isEmpty, let book = player.book {
-                        sheetChapters = await fetchChapters(book)
+                    guard let book = player.book else { return }
+                    // 播放页选集同样走章节缓存：无已加载章节时先立即显示缓存定位当前集，
+                    // 再后台静默刷新新章；刷新失败保留缓存/现有章节。
+                    var savedAt: Date? = nil
+                    if let cached = ChapterCache.cached(book) {
+                        savedAt = cached.savedAt
+                        if player.chapters.isEmpty { sheetChapters = cached.chapters }
+                    }
+                    if let savedAt, Date().timeIntervalSince(savedAt) < 60 { return }
+                    let fresh = await fetchChapters(book)
+                    guard !fresh.isEmpty, player.book?.id == book.id else { return }
+                    sheetChapters = fresh
+                    if player.chapters.isEmpty {
+                        player.chapters = fresh
+                        player.index = fresh.firstIndex(where: { $0.id == player.currentChapterId }) ?? player.index
+                    } else if fresh.count != player.chapters.count {
+                        // 静默更新集数（新章），当前集位置按集号保持不变
+                        let currentId = player.currentChapterId
+                        player.chapters = fresh
+                        player.index = fresh.firstIndex(where: { $0.id == currentId }) ?? player.index
                     }
                 }
             }
