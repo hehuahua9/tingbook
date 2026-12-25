@@ -102,6 +102,7 @@ enum WidgetSync {
             d.set(0, forKey: "widget.startAt")
             d.set(0, forKey: "widget.endAt")
         }
+        d.synchronize()
         WidgetCenter.shared.reloadAllTimelines()
         cacheCoverIfNeeded(coverURL)
     }
@@ -128,6 +129,7 @@ enum WidgetSync {
             guard let data, UIImage(data: data) != nil else { return }
             try? data.write(to: file, options: .atomic)
             d.set(coverURL, forKey: "widget.coverFileURL")
+            d.synchronize()
             WidgetCenter.shared.reloadAllTimelines()
         }.resume()
     }
@@ -140,7 +142,21 @@ enum WidgetSync {
         d.set(0, forKey: "widget.startAt")
         d.set(0, forKey: "widget.endAt")
         d.set(Date().timeIntervalSince1970, forKey: "widget.updatedAt")
+        d.synchronize()
         WidgetCenter.shared.reloadAllTimelines()
+    }
+
+    /// 小组件诊断：容器是否可达、共享数据回读书名、组 ID。
+    /// 容器不可达通常说明签名时主 App/扩展未拿到 App Group 权限。
+    static func diagnostic() -> (containerReachable: Bool, bookTitle: String) {
+        let container = FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: appGroupId)
+        let reachable = container.map {
+            FileManager.default.fileExists(atPath: $0.path)
+        } ?? false
+        let title = UserDefaults(suiteName: appGroupId)?
+            .string(forKey: "widget.bookTitle") ?? ""
+        return (reachable, title)
     }
 }
 struct HistoryItem: Identifiable, Codable {
@@ -3608,6 +3624,77 @@ struct SettingsView: View {
 
 // MARK: - Mine
 
+struct AboutView: View {
+    @State private var containerReachable = false
+    @State private var sharedBookTitle = ""
+
+    private func refreshDiagnostic() {
+        let result = WidgetSync.diagnostic()
+        containerReachable = result.containerReachable
+        sharedBookTitle = result.bookTitle
+    }
+
+    private func diagnosticRow(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(title).foregroundStyle(.secondary)
+            Spacer(minLength: 12)
+            Text(value)
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+        }
+        .font(.subheadline)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                VStack(spacing: 12) {
+                    Text("听书 TingBook\n导入源、推荐、书架、选集、后台播放，封面同步系统播放器。")
+                        .multilineTextAlignment(.center)
+                    Text(AppVersion.text).font(.subheadline).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(18)
+                .background(Color(.secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: TBStyle.cardRadius, style: .continuous))
+
+                Button {
+                    refreshDiagnostic()
+                } label: {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Label("小组件诊断", systemImage: "square.grid.2x2.fill")
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Label("点按刷新", systemImage: "arrow.clockwise")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        diagnosticRow("App Group 容器",
+                                      containerReachable ? "可达" : "不可达")
+                        diagnosticRow("共享数据书名",
+                                      sharedBookTitle.isEmpty ? "空" : sharedBookTitle)
+                        diagnosticRow("组 ID", WidgetSync.appGroupId)
+                    }
+                    .padding(18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(.secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: TBStyle.cardRadius, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("点按重新读取小组件共享数据")
+            }
+            .padding(16)
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("关于")
+        .onAppear { refreshDiagnostic() }
+    }
+}
+
 struct MineView: View {
     @ObservedObject var player: Player
     @ObservedObject var store: Store
@@ -3664,12 +3751,7 @@ struct MineView: View {
                         } label: { row("gearshape.fill", "设置") }
                         Divider().padding(.leading, 60)
                         NavigationLink {
-                            VStack(spacing: 12) {
-                                Text("听书 TingBook\n导入源、推荐、书架、选集、后台播放，封面同步系统播放器。")
-                                    .multilineTextAlignment(.center)
-                                Text(AppVersion.text).font(.subheadline).foregroundStyle(.secondary)
-                            }
-                            .padding().navigationTitle("关于")
+                            AboutView()
                         } label: { row("info.circle.fill", "关于", AppVersion.short) }
                     }
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: TBStyle.cardRadius, style: .continuous))
