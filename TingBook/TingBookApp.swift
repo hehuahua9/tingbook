@@ -2,6 +2,7 @@ import SwiftUI
 import AVFoundation
 import MediaPlayer
 import UniformTypeIdentifiers
+import PhotosUI
 
 @main struct TingBookApp: App { var body: some Scene { WindowGroup { RootView() } } }
 
@@ -33,6 +34,10 @@ struct HistoryItem: Identifiable, Codable {
     let chapterId: Int
     let chapterTitle: String
     let date: Date
+}
+
+func dismissKeyboard() {
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
 }
 
 // MARK: - API helpers
@@ -82,6 +87,9 @@ final class Store: ObservableObject {
     @Published var history: [HistoryItem] = [] { didSet { save(history, "history") } }
     @Published var sourceName: String = UserDefaults.standard.string(forKey: "sourceName") ?? "未导入源" {
         didSet { UserDefaults.standard.set(sourceName, forKey: "sourceName") }
+    }
+    @Published var sourceContent: String = UserDefaults.standard.string(forKey: "sourceContent") ?? "" {
+        didSet { UserDefaults.standard.set(sourceContent, forKey: "sourceContent") }
     }
     @Published var searchHistory: [String] = [] { didSet { save(searchHistory, "searchHistory") } }
     @Published var listened: Set<String> = [] { didSet { save(Array(listened), "listened") } }
@@ -301,6 +309,11 @@ final class Player: ObservableObject {
         saveResume()
         updateNowPlaying()
     }
+    func playChapter(at i: Int) {
+        guard chapters.indices.contains(i) else { return }
+        index = i
+        Task { await load() }
+    }
     func next() { if index + 1 < chapters.count { index += 1; Task { await load() } } }
     func prev() { if index > 0 { index -= 1; Task { await load() } } }
     func skip(_ seconds: Double) {
@@ -401,24 +414,140 @@ final class Player: ObservableObject {
 
 // MARK: - Source import
 
+/// 解析源内容（JSON / JS / 纯文本）。成功返回提示并保存原文；失败返回明确原因。
+func importSourceData(_ data: Data, filename: String, store: Store) -> String {
+    guard !data.isEmpty else { return "导入失败：文件是空的" }
+    // 去 BOM，依次尝试 utf8 / utf16
+    var bytes = data
+    if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { bytes = Data(bytes.dropFirst(3)) }
+    let text = String(data: bytes, encoding: .utf8)
+        ?? String(data: bytes, encoding: .utf16)
+        ?? String(decoding: bytes, as: UTF8.self)
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "导入失败：内容为空" }
+
+    func save(_ name: String) -> String {
+        store.sourceName = name
+        store.sourceContent = trimmed
+        return "导入成功：\(name)"
+    }
+    // JSON 源（Legado 格式：对象或数组，含 bookSourceName）
+    if let obj = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) {
+        let dicts: [[String: Any]]
+        if let arr = obj as? [[String: Any]] { dicts = arr }
+        else if let d = obj as? [String: Any] { dicts = [d] }
+        else { dicts = [] }
+        for d in dicts {
+            for key in ["bookSourceName", "name", "title", "sourceName"] {
+                if let n = d[key] as? String, !n.isEmpty { return save(n) }
+            }
+        }
+        if !dicts.isEmpty {
+            let base = (filename as NSString).deletingPathExtension
+            return save(base.isEmpty ? "已导入源" : base)
+        }
+    }
+    // JS / 文本源：识别听友FM
+    let lower = trimmed.lowercased()
+    if lower.contains("tingyoufm") || lower.contains("tingyou.fm") || trimmed.contains("听友") {
+        return save("[听]听友FM")
+    }
+    if lower.contains("booksource") || lower.contains("searchurl") || lower.contains("rulecontent") {
+        let base = (filename as NSString).deletingPathExtension
+        return save(base.isEmpty ? "已导入源" : base)
+    }
+    return "导入失败：没识别出书源格式（需要 JSON 或听友FM源文件）"
+}
+
 func importSource(_ url: URL, store: Store) -> String {
     let scoped = url.startAccessingSecurityScopedResource()
     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-    guard let data = try? Data(contentsOf: url) else { return "导入失败：读不到文件" }
-    if let obj = try? JSONSerialization.jsonObject(with: data) {
-        if let arr = obj as? [[String: Any]], let n = arr.first?["bookSourceName"] as? String {
-            store.sourceName = n; return "已导入：\(n)"
+    var data: Data?
+    var coordError: NSError?
+    NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordError) { u in
+        data = try? Data(contentsOf: u)
+    }
+    if data == nil { data = try? Data(contentsOf: url) }
+    guard let data else { return "导入失败：读不到文件，请把文件先存到「文件」App 再选" }
+    return importSourceData(data, filename: url.lastPathComponent, store: store)
+}
+
+struct SourceManageView: View {
+    @ObservedObject var store: Store
+    @State var importing = false
+    @State var pasteText = ""
+    @State var urlText = ""
+    @State var msg = ""
+    @State var showMsg = false
+    @FocusState var focused: Bool
+    func show(_ m: String) { msg = m; showMsg = true }
+    var body: some View {
+        Form {
+            Section("当前书源") {
+                Label(store.sourceName, systemImage: store.sourceContent.isEmpty ? "doc" : "checkmark.circle.fill")
+                if !store.sourceContent.isEmpty {
+                    Button("清除已导入源", role: .destructive) {
+                        store.sourceName = "未导入源"; store.sourceContent = ""
+                        show("已清除")
+                    }
+                }
+            }
+            Section("文件导入") {
+                Button { importing = true } label: {
+                    Label("选择源文件（JSON / JS / 文本）", systemImage: "folder")
+                }
+                Text("文件在微信里打不开时，先转发到「文件」App 再来选。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("粘贴导入") {
+                TextEditor(text: $pasteText).frame(height: 110).focused($focused)
+                Button("导入粘贴内容") {
+                    dismissKeyboard()
+                    show(importSourceData(Data(pasteText.utf8), filename: "粘贴源", store: store))
+                }.disabled(pasteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            Section("链接导入") {
+                TextField("https://…/source.json", text: $urlText)
+                    .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .focused($focused).submitLabel(.go)
+                    .onSubmit { Task { await importFromURL() } }
+                Button("从链接导入") { Task { await importFromURL() } }
+                    .disabled(urlText.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
         }
-        if let d = obj as? [String: Any], let n = d["bookSourceName"] as? String {
-            store.sourceName = n; return "已导入：\(n)"
+        .navigationTitle("书源管理")
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") { focused = false; dismissKeyboard() }
+            }
+        }
+        // .item 允许任意文件，避免微信/无扩展名源文件在选择器里灰掉选不了
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: false) { r in
+            switch r {
+            case .success(let urls):
+                if let url = urls.first { show(importSource(url, store: store)) }
+                else { show("导入失败：没选到文件") }
+            case .failure(let e):
+                show("导入失败：\(e.localizedDescription)")
+            }
+        }
+        .alert(msg, isPresented: $showMsg) { Button("好", role: .cancel) {} }
+    }
+    func importFromURL() async {
+        dismissKeyboard()
+        let t = urlText.trimmingCharacters(in: .whitespaces)
+        guard let url = URL(string: t), url.scheme == "http" || url.scheme == "https" else {
+            show("导入失败：链接格式不对"); return
+        }
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            show(importSourceData(data, filename: url.lastPathComponent, store: store))
+        } catch {
+            show("导入失败：下载不了（\(error.localizedDescription)）")
         }
     }
-    let text = String(data: data, encoding: .utf8) ?? ""
-    if text.contains("tingyoufm") || text.contains("听友") {
-        store.sourceName = "[听]听友FM"; return "已导入：[听]听友FM"
-    }
-    store.sourceName = url.deletingPathExtension().lastPathComponent
-    return "已导入：\(store.sourceName)"
 }
 
 // MARK: - Shared views
@@ -458,6 +587,7 @@ struct RecommendView: View {
     @State var msg = ""
     @State var selectedCategory = "有声小说"
     @State var loading = false
+    @FocusState var searchFocused: Bool
     let categories: [(String, String)] = [
         ("有声小说", "/listening-api/category?page=1&category=2"),
         ("评书", "/listening-api/category?page=1&category=1"),
@@ -476,15 +606,17 @@ struct RecommendView: View {
                 HStack {
                     TextField("搜书名", text: $keyword)
                         .textFieldStyle(.roundedBorder)
-                        .onSubmit { Task { await search() } }
-                    Button("搜索") { Task { await search() } }
+                        .focused($searchFocused)
+                        .submitLabel(.search)
+                        .onSubmit { searchFocused = false; dismissKeyboard(); Task { await search() } }
+                    Button("搜索") { searchFocused = false; dismissKeyboard(); Task { await search() } }
                 }
                 if !store.searchHistory.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             Image(systemName: "clock").font(.caption).foregroundStyle(.secondary)
                             ForEach(store.searchHistory, id: \.self) { kw in
-                                Button(kw) { keyword = kw; Task { await search() } }
+                                Button(kw) { keyword = kw; searchFocused = false; dismissKeyboard(); Task { await search() } }
                                     .font(.caption).buttonStyle(.bordered)
                             }
                         }
@@ -494,6 +626,7 @@ struct RecommendView: View {
                     HStack(spacing: 8) {
                         ForEach(categories, id: \.0) { cat in
                             Button(cat.0) {
+                                searchFocused = false; dismissKeyboard()
                                 selectedCategory = cat.0
                                 Task { await loadCategory(cat.1) }
                             }
@@ -506,6 +639,7 @@ struct RecommendView: View {
                 if loading { ProgressView() }
                 List(books) { b in NavigationLink(value: b) { BookRow(b: b) } }
                     .listStyle(.plain)
+                    .scrollDismissesKeyboard(.interactively)
             }
             .padding()
             .navigationTitle("推荐")
@@ -550,15 +684,17 @@ struct RecommendView: View {
 
 // MARK: - Chapters
 
-struct ChapterView: View {
+/// 选集组件：区间跳转 + 倒序 + 集数/章节名列表。每次只渲染 100 集，集多不卡。
+struct ChapterPickerView: View {
     let book: Book
+    let chapters: [Chapter]
     @ObservedObject var player: Player
     @ObservedObject var store: Store
-    @State var chapters: [Chapter] = []
+    var onPlay: (Int) -> Void
     @State var rangeStart = 0
     @State var reversed = false
-    @State var showPlayer = false
     @State var jump = ""
+    @FocusState var jumpFocused: Bool
     var ranges: [(Int, Int)] {
         stride(from: 0, to: max(chapters.count, 1), by: 100).map { ($0, min($0 + 100, chapters.count)) }
     }
@@ -566,6 +702,109 @@ struct ChapterView: View {
         let s = Array(chapters.dropFirst(rangeStart).prefix(100))
         return reversed ? Array(s.reversed()) : s
     }
+    func doJump() {
+        jumpFocused = false; dismissKeyboard()
+        if let n = Int(jump.trimmingCharacters(in: .whitespaces)), n >= 1, n <= chapters.count {
+            rangeStart = (n - 1) / 100 * 100
+        }
+        jump = ""
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                TextField("跳到第几集", text: $jump)
+                    .keyboardType(.numberPad).textFieldStyle(.roundedBorder)
+                    .focused($jumpFocused).submitLabel(.go)
+                    .onSubmit { doJump() }
+                Button("跳转") { doJump() }
+                Button(reversed ? "正序" : "倒序") {
+                    jumpFocused = false; dismissKeyboard(); reversed.toggle()
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(ranges, id: \.0) { r in
+                        Button("\(r.0 + 1)-\(r.1)") {
+                            jumpFocused = false; dismissKeyboard(); rangeStart = r.0
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(rangeStart == r.0 ? .accentColor : .gray)
+                    }
+                }
+            }
+            if chapters.isEmpty {
+                ProgressView("加载选集…").frame(maxWidth: .infinity).padding(.vertical, 24)
+            } else {
+                LazyVStack(spacing: 0) {
+                    ForEach(shown) { ch in
+                        let isCurrent = player.book?.id == book.id && player.currentChapterId == ch.id
+                        let isListened = store.listened.contains("\(book.id)-\(ch.id)")
+                        Button {
+                            jumpFocused = false; dismissKeyboard()
+                            if let i = chapters.firstIndex(of: ch) { onPlay(i) }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text("\(ch.id)")
+                                    .font(.subheadline.monospacedDigit())
+                                    .frame(minWidth: 44, alignment: .trailing)
+                                    .foregroundStyle(isCurrent ? Color.accentColor : .secondary)
+                                Text(ch.title.isEmpty ? "第 \(ch.id) 集" : ch.title)
+                                    .font(.subheadline)
+                                    .lineLimit(1).truncationMode(.tail)
+                                    .foregroundStyle(isCurrent ? Color.accentColor
+                                                     : (isListened ? Color.secondary : Color.primary))
+                                Spacer(minLength: 8)
+                                if ch.duration > 0 {
+                                    Text("\(Int(ch.duration) / 60)分")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                if isCurrent {
+                                    Image(systemName: player.playing ? "waveform" : "pause.fill")
+                                        .font(.caption).foregroundStyle(Color.accentColor)
+                                } else if isListened {
+                                    Image(systemName: "checkmark")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 11).padding(.horizontal, 10)
+                            .background(isCurrent ? Color.accentColor.opacity(0.14) : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                        Divider().padding(.leading, 66)
+                    }
+                }
+            }
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") { jumpFocused = false; dismissKeyboard() }
+            }
+        }
+        .onChange(of: chapters.count) { _, _ in locateCurrent() }
+        .onAppear {
+            locateCurrent()
+        }
+    }
+    func locateCurrent() {
+            if let last = store.lastChapter(book),
+               let i = chapters.firstIndex(where: { $0.id == last.chapterId }) {
+                rangeStart = i / 100 * 100
+            }
+            if player.book?.id == book.id,
+               let i = chapters.firstIndex(where: { $0.id == player.currentChapterId }) {
+                rangeStart = i / 100 * 100
+            }
+    }
+}
+
+struct ChapterView: View {
+    let book: Book
+    @ObservedObject var player: Player
+    @ObservedObject var store: Store
+    @State var chapters: [Chapter] = []
+    @State var showPlayer = false
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -593,62 +832,26 @@ struct ChapterView: View {
                    let idx = chapters.firstIndex(where: { $0.id == last.chapterId }) {
                     Button { play(idx) } label: {
                         Label("继续听：\(last.chapterTitle)", systemImage: "play.circle.fill")
-                            .frame(maxWidth: .infinity)
+                            .lineLimit(1).frame(maxWidth: .infinity)
                     }.buttonStyle(.borderedProminent)
                 }
-                HStack {
-                    TextField("跳到第几集", text: $jump)
-                        .keyboardType(.numberPad).textFieldStyle(.roundedBorder)
-                    Button("跳转") {
-                        if let n = Int(jump), n >= 1, n <= chapters.count {
-                            rangeStart = (n - 1) / 100 * 100
-                        }
-                    }
-                    Button(reversed ? "正序" : "倒序") { reversed.toggle() }
-                }
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(ranges, id: \.0) { r in
-                            Button("\(r.0 + 1)-\(r.1)") { rangeStart = r.0 }
-                                .buttonStyle(.bordered)
-                                .tint(rangeStart == r.0 ? .accentColor : .gray)
-                        }
-                    }
-                }
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 5), spacing: 10) {
-                    ForEach(shown) { ch in
-                        let isCurrent = player.book?.id == book.id && player.currentChapterId == ch.id
-                        let isListened = store.listened.contains("\(book.id)-\(ch.id)")
-                        Button {
-                            if let i = chapters.firstIndex(of: ch) { play(i) }
-                        } label: {
-                            Text("\(ch.id)")
-                                .frame(maxWidth: .infinity).padding(.vertical, 12)
-                                .foregroundStyle(isListened && !isCurrent ? Color.secondary : Color.primary)
-                                .background(isCurrent ? Color.accentColor.opacity(0.3) : Color.gray.opacity(isListened ? 0.06 : 0.15))
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                        }.buttonStyle(.plain)
-                    }
-                }
-                if chapters.isEmpty { ProgressView("加载选集…").frame(maxWidth: .infinity) }
+                ChapterPickerView(book: book, chapters: chapters, player: player, store: store) { play($0) }
             }.padding()
         }
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("选集")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showPlayer) { PlayerView(player: player, store: store) }
+        .fullScreenCover(isPresented: $showPlayer) { PlayerView(player: player, store: store) }
         .task { await load() }
     }
     func play(_ i: Int) {
+        dismissKeyboard()
         player.play(book: book, chapters: chapters, index: i)
         showPlayer = true
     }
     func load() async {
         chapters = await fetchChapters(book.id)
         store.updateKnown(bookId: book.id, count: chapters.count)
-        if let last = store.lastChapter(book),
-           let i = chapters.firstIndex(where: { $0.id == last.chapterId }) {
-            rangeStart = i / 100 * 100
-        }
     }
 }
 
@@ -695,47 +898,121 @@ struct ShelfView: View {
 struct MineView: View {
     @ObservedObject var player: Player
     @ObservedObject var store: Store
-    @State var importing = false
-    @State var msg = ""
+    @State var downloadCount = 0
+    @State var avatarItem: PhotosPickerItem?
+    @State var avatarImage: UIImage?
     func fmtDuration(_ s: Double) -> String {
         let m = Int(s) / 60
         if m < 60 { return "\(m) 分钟" }
         return "\(m / 60) 小时 \(m % 60) 分钟"
     }
+    var avatarURL: URL { documentsDir().appendingPathComponent("avatar.jpg") }
+    func row(_ icon: String, _ title: String, _ trailing: String = "", color: Color = .primary) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: icon).font(.system(size: 20)).foregroundStyle(color).frame(width: 28)
+            Text(title).font(.body).foregroundStyle(.primary)
+            Spacer()
+            if !trailing.isEmpty { Text(trailing).font(.subheadline).foregroundStyle(.secondary) }
+            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+        }
+        .padding(.vertical, 15).padding(.horizontal, 18)
+        .contentShape(Rectangle())
+    }
     var body: some View {
         NavigationStack {
-            List {
-                Section("我的") {
-                    NavigationLink {
-                        BookList(title: "收藏", books: store.favs, player: player, store: store)
-                    } label: { Label("收藏（\(store.favs.count)）", systemImage: "star") }
-                    NavigationLink {
-                        HistoryList(player: player, store: store)
-                    } label: { Label("历史（\(store.history.count)）", systemImage: "clock") }
-                    NavigationLink {
-                        DownloadsView()
-                    } label: { Label("下载", systemImage: "arrow.down.circle") }
-                }
-                Section("听书统计") {
-                    Label("今日 \(fmtDuration(store.todaySeconds))", systemImage: "calendar")
-                    Label("总时长 \(fmtDuration(store.totalSeconds))", systemImage: "chart.bar")
-                }
-                Section("设置") {
-                    Button { importing = true } label: {
-                        Label("书源管理：\(store.sourceName)", systemImage: "doc.text")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text("我的").font(.system(size: 34, weight: .bold)).padding(.top, 8)
+                    // 顶部资料卡
+                    HStack(spacing: 16) {
+                        PhotosPicker(selection: $avatarItem, matching: .images) {
+                            Group {
+                                if let avatarImage {
+                                    Image(uiImage: avatarImage).resizable().scaledToFill()
+                                } else {
+                                    ZStack {
+                                        Circle().fill(Color.accentColor.opacity(0.15))
+                                        Image(systemName: "headphones").font(.title2).foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                            }
+                            .frame(width: 64, height: 64).clipShape(Circle())
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("主人").font(.title3.weight(.semibold))
+                            Text("点头像可换图 · 今日已听 \(fmtDuration(store.todaySeconds))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
                     }
-                    Stepper("片头跳过 \(store.skipIntro) 秒", value: $store.skipIntro, in: 0...120, step: 5)
-                    Toggle("音量均衡", isOn: $store.volumeBalance)
-                    NavigationLink {
-                        Text("听书 TingBook\n导入源、推荐、书架、选集、后台播放，封面同步系统播放器。")
-                            .padding().navigationTitle("关于")
-                    } label: { Label("关于", systemImage: "info.circle") }
+                    .padding(18)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24))
+
+                    Text("我的听书").font(.subheadline).foregroundStyle(.secondary).padding(.leading, 6)
+                    VStack(spacing: 0) {
+                        NavigationLink { BookList(title: "我喜欢的", books: store.favs, player: player, store: store) } label: {
+                            row("heart.fill", "我喜欢的", "\(store.favs.count) 本", color: .red)
+                        }
+                        Divider().padding(.leading, 60)
+                        NavigationLink { HistoryList(player: player, store: store) } label: {
+                            row("clock.fill", "最近播放", store.history.isEmpty ? "" : "\(store.history.count) 本")
+                        }
+                        Divider().padding(.leading, 60)
+                        NavigationLink { BookList(title: "我的收藏", books: store.favs, player: player, store: store) } label: {
+                            row("star.fill", "我的收藏", store.favs.isEmpty ? "" : "\(store.favs.count) 本")
+                        }
+                        Divider().padding(.leading, 60)
+                        NavigationLink { DownloadsView() } label: {
+                            row("arrow.down.circle.fill", "我的下载", downloadCount > 0 ? "\(downloadCount) 集" : "")
+                        }
+                    }
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24))
+
+                    VStack(spacing: 0) {
+                        NavigationLink { SourceManageView(store: store) } label: {
+                            row("doc.text.fill", "书源管理", store.sourceName)
+                        }
+                        Divider().padding(.leading, 60)
+                        NavigationLink {
+                            List {
+                                Label("今日 \(fmtDuration(store.todaySeconds))", systemImage: "calendar")
+                                Label("总时长 \(fmtDuration(store.totalSeconds))", systemImage: "chart.bar")
+                                Label("书架 \(store.shelf.count) 本 · 收藏 \(store.favs.count) 本", systemImage: "books.vertical")
+                            }.navigationTitle("听书统计")
+                        } label: { row("chart.bar.fill", "听书统计", fmtDuration(store.totalSeconds)) }
+                        Divider().padding(.leading, 60)
+                        NavigationLink {
+                            Form {
+                                Stepper("片头跳过 \(store.skipIntro) 秒", value: $store.skipIntro, in: 0...120, step: 5)
+                                Toggle("音量均衡", isOn: $store.volumeBalance)
+                            }.navigationTitle("设置")
+                        } label: { row("gearshape.fill", "设置") }
+                        Divider().padding(.leading, 60)
+                        NavigationLink {
+                            Text("听书 TingBook\n导入源、推荐、书架、选集、后台播放，封面同步系统播放器。")
+                                .padding().navigationTitle("关于")
+                        } label: { row("info.circle.fill", "关于") }
+                    }
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24))
+                    Spacer(minLength: 90)
                 }
-                if !msg.isEmpty { Text(msg).font(.caption).foregroundStyle(.secondary) }
+                .padding(.horizontal, 16)
             }
-            .navigationTitle("我的")
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.json, .text, .data]) { r in
-                if case .success(let url) = r { msg = importSource(url, store: store) }
+            .background(Color(.systemGroupedBackground))
+            .navigationBarHidden(true)
+            .onAppear {
+                let all = (try? FileManager.default.contentsOfDirectory(atPath: documentsDir().path)) ?? []
+                downloadCount = all.filter { $0.hasSuffix(".m4a") }.count
+                if avatarImage == nil, let d = try? Data(contentsOf: avatarURL) { avatarImage = UIImage(data: d) }
+            }
+            .onChange(of: avatarItem) { _, item in
+                Task {
+                    if let data = try? await item?.loadTransferable(type: Data.self),
+                       let img = UIImage(data: data) {
+                        avatarImage = img
+                        if let jpg = img.jpegData(compressionQuality: 0.85) { try? jpg.write(to: avatarURL) }
+                    }
+                }
             }
         }
     }
@@ -845,10 +1122,10 @@ struct RootView: View {
             }
             if player.hasContent {
                 MiniPlayerBar(player: player) { showPlayer = true }
-                    .padding(.bottom, 96)
+                    .padding(.bottom, 74)
             }
         }
-        .sheet(isPresented: $showPlayer) { PlayerView(player: player, store: store) }
+        .fullScreenCover(isPresented: $showPlayer) { PlayerView(player: player, store: store) }
         .onAppear {
             player.store = store
             player.restoreFromStore()
@@ -861,8 +1138,12 @@ struct RootView: View {
 struct PlayerView: View {
     @ObservedObject var player: Player
     @ObservedObject var store: Store
+    @Environment(\.dismiss) var dismiss
     @State var dragValue: Double = 0
     @State var dragging = false
+    @State var showChapters = false
+    @State var sheetChapters: [Chapter] = []
+    @State var dragOffset: CGFloat = 0
     func fmt(_ t: Double) -> String {
         let s = Int(max(0, t))
         return String(format: "%d:%02d", s / 60, s % 60)
@@ -872,115 +1153,245 @@ struct PlayerView: View {
         if player.sleepMinutes == -1 { return "本集结束" }
         return "\(player.sleepMinutes)分钟"
     }
+    var shownTime: Double { dragging ? dragValue * player.duration : player.current }
+    func bottomItem(_ icon: String, _ label: String) -> some View {
+        VStack(spacing: 5) {
+            Image(systemName: icon).font(.system(size: 21))
+            Text(label).font(.caption2)
+        }
+        .foregroundStyle(.white.opacity(0.85))
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+    }
     var body: some View {
         ZStack {
-            LinearGradient(colors: [Color(red: 0.23, green: 0.16, blue: 0.24),
-                                    Color(red: 0.10, green: 0.07, blue: 0.11)],
+            // 封面模糊取色背景 + 深色遮罩
+            GeometryReader { geo in
+                AsyncImage(url: URL(string: player.book?.cover ?? "")) { img in
+                    img.resizable().scaledToFill()
+                } placeholder: {
+                    LinearGradient(colors: [Color(red: 0.23, green: 0.16, blue: 0.24),
+                                            Color(red: 0.10, green: 0.07, blue: 0.11)],
+                                   startPoint: .top, endPoint: .bottom)
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
+                .blur(radius: 60)
+                .scaleEffect(1.35)
+            }
+            .ignoresSafeArea()
+            Color.black.opacity(0.55).ignoresSafeArea()
+            LinearGradient(colors: [.black.opacity(0.25), .clear, .black.opacity(0.45)],
                            startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
-            VStack(spacing: 20) {
-                Capsule().fill(.white.opacity(0.4)).frame(width: 40, height: 5).padding(.top, 8)
+
+            VStack(spacing: 14) {
+                Capsule().fill(.white.opacity(0.45)).frame(width: 40, height: 5)
+                    .padding(.top, 8)
+                Spacer(minLength: 8)
                 if let book = player.book {
                     AsyncImage(url: URL(string: book.cover)) { $0.resizable().scaledToFill() } placeholder: { Color.gray }
-                        .frame(width: 300, height: 300)
+                        .frame(width: 292, height: 292)
                         .clipShape(RoundedRectangle(cornerRadius: 16))
-                        .shadow(radius: 20)
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(player.title).font(.title3.bold()).foregroundStyle(.white).lineLimit(1)
-                            Text(book.title).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                        .shadow(color: .black.opacity(0.5), radius: 28, y: 12)
+                        .scaleEffect(player.playing ? 1.0 : 0.92)
+                        .animation(.spring(response: 0.55, dampingFraction: 0.82), value: player.playing)
+                    Spacer(minLength: 8)
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(player.title)
+                                .font(.title3.weight(.semibold)).foregroundStyle(.white)
+                                .lineLimit(1).truncationMode(.tail)
+                            Text(book.title)
+                                .font(.subheadline).foregroundStyle(.white.opacity(0.6))
+                                .lineLimit(1).truncationMode(.tail)
                         }
-                        Spacer()
+                        Spacer(minLength: 0)
                         Button { store.toggleFav(book) } label: {
                             Image(systemName: store.favs.contains(where: { $0.id == book.id }) ? "star.fill" : "star")
-                                .foregroundStyle(.white)
+                                .font(.title3).foregroundStyle(.white).frame(width: 40, height: 40)
                         }
-                        ShareLink(item: "\(book.title) https://tingyoufm.com") {
-                            Image(systemName: "square.and.arrow.up").foregroundStyle(.white)
+                        Menu {
+                            ShareLink(item: "\(book.title) https://tingyoufm.com") {
+                                Label("分享", systemImage: "square.and.arrow.up")
+                            }
+                            Button { player.downloadCurrent() } label: {
+                                Label(player.downloading ? "下载中…" : "下载本集", systemImage: "arrow.down.circle")
+                            }
+                            Button { store.toggleShelf(book) } label: {
+                                Label(store.shelf.contains(where: { $0.id == book.id }) ? "移出书架" : "加入书架",
+                                      systemImage: "books.vertical")
+                            }
+                            Button { store.toggleFav(book) } label: {
+                                Label(store.favs.contains(where: { $0.id == book.id }) ? "取消收藏" : "收藏",
+                                      systemImage: "star")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.title3.weight(.semibold)).foregroundStyle(.white)
+                                .frame(width: 40, height: 40).contentShape(Rectangle())
                         }
-                        .padding(.leading, 14)
                     }
                 }
-                VStack(spacing: 6) {
-                    Slider(value: $dragValue, in: 0...1) { editing in
-                        dragging = editing
-                        if !editing { player.seek(toFraction: dragValue) }
-                    }.tint(.white)
-                    HStack {
-                        Text(fmt(dragging ? dragValue * player.duration : player.current))
-                        Spacer()
-                        Text(fmt(player.duration))
-                    }
-                    .font(.caption).foregroundStyle(.white.opacity(0.6))
-                }
-                HStack(spacing: 28) {
-                    Button { player.prev() } label: {
-                        Image(systemName: "backward.fill").font(.title2).foregroundStyle(.white)
-                            .frame(width: 52, height: 52)
-                    }
-                    Button { player.skip(-15) } label: {
-                        Image(systemName: "gobackward.15").font(.title2).foregroundStyle(.white)
-                            .frame(width: 52, height: 52)
-                    }
-                    Button { player.toggle() } label: {
-                        Image(systemName: player.playing ? "pause.fill" : "play.fill")
-                            .font(.system(size: 40)).foregroundStyle(.white)
-                            .frame(width: 76, height: 76)
-                    }
-                    Button { player.skip(15) } label: {
-                        Image(systemName: "goforward.15").font(.title2).foregroundStyle(.white)
-                            .frame(width: 52, height: 52)
-                    }
-                    Button { player.next() } label: {
-                        Image(systemName: "forward.fill").font(.title2).foregroundStyle(.white)
-                            .frame(width: 52, height: 52)
-                    }
-                }
-                HStack(spacing: 10) {
-                    Image(systemName: "speaker.fill")
-                    VolumeView().frame(height: 30)
-                    Image(systemName: "speaker.wave.3.fill")
-                }.foregroundStyle(.white.opacity(0.7))
-                HStack(spacing: 12) {
-                    Menu {
-                        ForEach([Float(0.75), Float(1.0), Float(1.25), Float(1.5), Float(2.0)], id: \.self) { r in
-                            Button {
-                                player.setRate(r)
-                            } label: {
-                                if player.rate == r {
-                                    Label("\(r, specifier: "%.2g")x", systemImage: "checkmark")
-                                } else {
-                                    Text("\(r, specifier: "%.2g")x")
-                                }
+                // 拖动时放大显示时间（占位固定高度，不跳动）
+                Text(fmt(shownTime))
+                    .font(.title2.weight(.bold).monospacedDigit()).foregroundStyle(.white)
+                    .padding(.horizontal, 18).padding(.vertical, 7)
+                    .background(.white.opacity(0.18), in: Capsule())
+                    .opacity(dragging ? 1 : 0)
+                    .scaleEffect(dragging ? 1 : 0.8)
+                    .animation(.spring(response: 0.3, dampingFraction: 0.8), value: dragging)
+                    .frame(height: 42)
+                // 细进度条：拖动只更新显示，松手才跳转
+                VStack(spacing: 7) {
+                    GeometryReader { geo in
+                        let frac = min(max(dragging ? dragValue : player.progress, 0), 1)
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(.white.opacity(0.28)).frame(height: dragging ? 7 : 5)
+                            Capsule().fill(.white)
+                                .frame(width: max(5, geo.size.width * frac), height: dragging ? 7 : 5)
+                            if dragging {
+                                Circle().fill(.white).frame(width: 16, height: 16)
+                                    .offset(x: min(max(geo.size.width * frac - 8, 0), geo.size.width - 16))
+                                    .shadow(color: .black.opacity(0.35), radius: 4, y: 1)
                             }
                         }
-                    } label: {
-                        Label("\(player.rate, specifier: "%.2g")x", systemImage: "speedometer")
-                    }.buttonStyle(.bordered).tint(.white)
+                        .frame(height: 28)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { v in
+                                    dragging = true
+                                    dragValue = min(max(v.location.x / max(geo.size.width, 1), 0), 1)
+                                }
+                                .onEnded { _ in
+                                    player.seek(toFraction: dragValue)
+                                    dragging = false
+                                }
+                        )
+                    }
+                    .frame(height: 28)
+                    HStack {
+                        Text(fmt(shownTime))
+                        Spacer()
+                        Text("-" + fmt(max(0, player.duration - shownTime)))
+                    }
+                    .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.6))
+                }
+                HStack {
+                    Button { player.prev() } label: {
+                        Image(systemName: "backward.fill").font(.system(size: 30)).foregroundStyle(.white)
+                            .frame(width: 58, height: 64)
+                    }
+                    Spacer()
+                    Button { player.skip(-15) } label: {
+                        Image(systemName: "gobackward.15").font(.title2).foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 52, height: 64)
+                    }
+                    Spacer()
+                    Button { player.toggle() } label: {
+                        Image(systemName: player.playing ? "pause.fill" : "play.fill")
+                            .font(.system(size: 54)).foregroundStyle(.white)
+                            .frame(width: 84, height: 84)
+                    }
+                    Spacer()
+                    Button { player.skip(15) } label: {
+                        Image(systemName: "goforward.15").font(.title2).foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 52, height: 64)
+                    }
+                    Spacer()
+                    Button { player.next() } label: {
+                        Image(systemName: "forward.fill").font(.system(size: 30)).foregroundStyle(.white)
+                            .frame(width: 58, height: 64)
+                    }
+                }
+                HStack(spacing: 12) {
+                    Image(systemName: "speaker.fill").font(.caption)
+                    VolumeView().frame(height: 28)
+                    Image(systemName: "speaker.wave.3.fill").font(.caption)
+                }.foregroundStyle(.white.opacity(0.65))
+                // 底部一排小图标：倍速 / 定时 / 选集 / 下载
+                HStack(alignment: .top, spacing: 0) {
+                    Menu {
+                        ForEach([Float(0.75), Float(1.0), Float(1.25), Float(1.5), Float(2.0)], id: \.self) { r in
+                            Button { player.setRate(r) } label: {
+                                if player.rate == r {
+                                    Label("\(r, specifier: "%.2g")x", systemImage: "checkmark")
+                                } else { Text("\(r, specifier: "%.2g")x") }
+                            }
+                        }
+                    } label: { bottomItem("speedometer", "\(String(format: "%.2g", player.rate))x") }
                     Menu {
                         Button("关闭") { player.setSleep(0) }
                         Button("15 分钟") { player.setSleep(15) }
                         Button("30 分钟") { player.setSleep(30) }
                         Button("60 分钟") { player.setSleep(60) }
                         Button("本集结束") { player.setSleep(-1) }
-                    } label: {
-                        Label(sleepLabel, systemImage: "moon.zzz")
-                    }.buttonStyle(.bordered).tint(.white)
-                    Button {
-                        player.downloadCurrent()
-                    } label: {
-                        Label(player.downloading ? "下载中" : "下载本集", systemImage: "arrow.down.circle")
-                    }.buttonStyle(.bordered).tint(.white)
+                    } label: { bottomItem("moon.zzz", sleepLabel) }
+                    Button { showChapters = true } label: { bottomItem("list.bullet", "选集") }
+                    Button { player.downloadCurrent() } label: {
+                        bottomItem(player.downloading ? "arrow.down.circle.fill" : "arrow.down.circle",
+                                   player.downloading ? "下载中" : "下载")
+                    }
                 }
+                .padding(.top, 4)
                 if !player.downloadMsg.isEmpty {
                     Text(player.downloadMsg).font(.caption).foregroundStyle(.white.opacity(0.6))
                 }
-                Spacer()
-            }.padding(.horizontal, 28)
+                Spacer(minLength: 10)
+            }
+            .padding(.horizontal, 28)
+            .offset(y: dragOffset)
         }
+        // 下滑关闭（竖直为主才触发，不抢进度条横拖）
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .onChanged { v in
+                    if v.translation.height > 0 && v.translation.height > abs(v.translation.width) * 1.4 {
+                        dragOffset = v.translation.height
+                    }
+                }
+                .onEnded { v in
+                    if dragOffset > 120 || v.predictedEndTranslation.height > 260 {
+                        dismiss()
+                    } else {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { dragOffset = 0 }
+                    }
+                }
+        )
         .onAppear { dragValue = player.progress }
         .onChange(of: player.progress) { _, newValue in
             if !dragging { dragValue = newValue }
+        }
+        .sheet(isPresented: $showChapters) {
+            NavigationStack {
+                ScrollView {
+                    if let book = player.book {
+                        ChapterPickerView(book: book,
+                                          chapters: sheetChapters.isEmpty ? player.chapters : sheetChapters,
+                                          player: player, store: store) { i in
+                            if player.chapters.isEmpty { player.chapters = sheetChapters }
+                            player.playChapter(at: i)
+                            showChapters = false
+                        }.padding()
+                    }
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .navigationTitle("选集")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("关闭") { showChapters = false }
+                    }
+                }
+                .task {
+                    if player.chapters.isEmpty, let book = player.book {
+                        sheetChapters = await fetchChapters(book.id)
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
     }
 }
