@@ -32,16 +32,18 @@ enum AppVersion {
 
 // MARK: - Models
 
-struct Book: Identifiable, Hashable, Codable {
+struct Book: Identifiable, Hashable, Codable, Sendable {
     let id: String
     let title: String
     let cover: String
     let author: String
     var count: Int = 0
     var intro: String = ""
-    enum CodingKeys: String, CodingKey { case id, title, cover, author, count, intro }
-    init(id: String, title: String, cover: String, author: String, count: Int = 0, intro: String = "") {
-        self.id = id; self.title = title; self.cover = cover; self.author = author; self.count = count; self.intro = intro
+    var sourceId: String? = nil
+    var sourceName: String? = nil
+    enum CodingKeys: String, CodingKey { case id, title, cover, author, count, intro, sourceId, sourceName }
+    init(id: String, title: String, cover: String, author: String, count: Int = 0, intro: String = "", sourceId: String? = nil, sourceName: String? = nil) {
+        self.id = id; self.title = title; self.cover = cover; self.author = author; self.count = count; self.intro = intro; self.sourceId = sourceId; self.sourceName = sourceName
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -51,9 +53,11 @@ struct Book: Identifiable, Hashable, Codable {
         author = try c.decodeIfPresent(String.self, forKey: .author) ?? ""
         count = try c.decodeIfPresent(Int.self, forKey: .count) ?? 0
         intro = try c.decodeIfPresent(String.self, forKey: .intro) ?? ""
+        sourceId = try c.decodeIfPresent(String.self, forKey: .sourceId)
+        sourceName = try c.decodeIfPresent(String.self, forKey: .sourceName)
     }
 }
-struct Chapter: Identifiable, Hashable, Codable { let id: Int; let title: String; var duration: Double = 0; var url: String = "" }
+struct Chapter: Identifiable, Hashable, Codable, Sendable { let id: Int; let title: String; var duration: Double = 0; var url: String = "" }
 
 struct HistoryItem: Identifiable, Codable {
     var id: String { book.id }
@@ -78,19 +82,81 @@ func dismissKeyboard() {
 //   @text @href @src @html / ##正则##替换
 // - @js: 规则（JavaScriptCore，注入 result 与 baseUrl）
 
-/// 书源列表条目：可导入多个源并存，点选任意一个切换为当前生效源。
-struct SourceItem: Codable, Identifiable, Equatable {
+enum SourceTestStatus: String, Codable, Equatable, Sendable {
+    case available
+    case slow
+    case suspectedInvalid
+    case timeout
+    case invalid
+
+    var label: String {
+        switch self {
+        case .available: return "可用"
+        case .slow: return "慢"
+        case .suspectedInvalid: return "疑似失效"
+        case .timeout: return "超时"
+        case .invalid: return "不可用"
+        }
+    }
+    var isFailure: Bool {
+        self == .invalid || self == .timeout || self == .suspectedInvalid
+    }
+}
+
+/// 书源列表条目：可导入多个源并存，所有合法源默认参与推荐与搜索。
+struct SourceItem: Codable, Identifiable, Equatable, Sendable {
     var id: String
     var name: String
     var content: String
     var importedAt: Date
-    /// 内容能否被规则引擎解析（格式合法的书源才可生效）
+    var enabled: Bool = true
+    var alias: String? = nil
+    var isPinned: Bool = false
+    var lastTestStatus: SourceTestStatus? = nil
+    var lastTestLatencyMs: Int? = nil
+    var lastTestedAt: Date? = nil
+    enum CodingKeys: String, CodingKey {
+        case id, name, content, importedAt, enabled, alias, isPinned, lastTestStatus, lastTestLatencyMs, lastTestedAt
+    }
+    init(id: String, name: String, content: String, importedAt: Date,
+         enabled: Bool = true, alias: String? = nil, isPinned: Bool = false,
+         lastTestStatus: SourceTestStatus? = nil, lastTestLatencyMs: Int? = nil, lastTestedAt: Date? = nil) {
+        self.id = id; self.name = name; self.content = content; self.importedAt = importedAt
+        self.enabled = enabled; self.alias = alias; self.isPinned = isPinned
+        self.lastTestStatus = lastTestStatus; self.lastTestLatencyMs = lastTestLatencyMs; self.lastTestedAt = lastTestedAt
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        content = try c.decode(String.self, forKey: .content)
+        importedAt = try c.decodeIfPresent(Date.self, forKey: .importedAt) ?? Date()
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        alias = try c.decodeIfPresent(String.self, forKey: .alias)
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        lastTestStatus = try c.decodeIfPresent(SourceTestStatus.self, forKey: .lastTestStatus)
+        lastTestLatencyMs = try c.decodeIfPresent(Int.self, forKey: .lastTestLatencyMs)
+        lastTestedAt = try c.decodeIfPresent(Date.self, forKey: .lastTestedAt)
+    }
+    /// 优先显示备注名
+    var displayName: String {
+        let a = (alias ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return a.isEmpty ? name : a
+    }
+    /// 内容能否被规则引擎解析（格式合法的书源才可参与搜索和推荐）
     var isValid: Bool { LegadoSource.parse(content) != nil }
-    var statusLabel: String { isValid ? "书源" : "格式不支持" }
+    var statusLabel: String { isValid ? "已启用" : "格式不支持" }
+}
+
+struct SearchBookGroup: Identifiable, Hashable, Sendable {
+    var id: String
+    var primary: Book
+    var variants: [Book]
+    var sourceNames: [String]
 }
 
 /// 解析后的书源：全部字段来自导入的源 JSON，代码里不写任何站点信息。
-struct LegadoSource {
+struct LegadoSource: Sendable {
     var name: String
     var baseUrl: String
     var headers: [String: String]
@@ -181,9 +247,27 @@ struct LegadoSource {
     }
 }
 
-/// 当前已导入并生效的书源（读持久化内容，重启后仍有效；未导入返回 nil）
-func currentLegadoSource() -> LegadoSource? {
-    LegadoSource.parse(UserDefaults.standard.string(forKey: "sourceContent") ?? "")
+/// 按书所属书源解析出 LegadoSource（兼容旧数据无 sourceId 时按 baseUrl 匹配或取首个启用源）
+func resolveSourceItem(for book: Book?) -> SourceItem? {
+    let sources = Store.shared.sources
+    if let sid = book?.sourceId, !sid.isEmpty,
+       let hit = sources.first(where: { $0.id == sid && $0.isValid }) {
+        return hit
+    }
+    if let bid = book?.id, !bid.isEmpty {
+        if let hit = sources.first(where: { item in
+            guard item.isValid, let base = LegadoSource.parse(item.content)?.baseUrl, !base.isEmpty else { return false }
+            return bid.hasPrefix(base)
+        }) {
+            return hit
+        }
+    }
+    return Store.shared.enabledSources.first ?? sources.first(where: { $0.isValid })
+}
+
+func legadoSource(for book: Book?) -> LegadoSource? {
+    guard let item = resolveSourceItem(for: book) else { return nil }
+    return LegadoSource.parse(item.content)
 }
 
 func decodeHTMLEntities(_ text: String) -> String {
@@ -654,16 +738,50 @@ struct RuleEngine {
         return req
     }
 
-    /// 按模板发请求，返回 (响应文本, 最终 URL)
-    func fetchText(template: String, key: String = "", page: Int = 1, base: String = "") async -> (String, String)? {
-        guard let req = makeRequest(template: template, key: key, page: page, base: base),
-              let (data, response) = try? await URLSession.shared.data(for: req) else { return nil }
-        let finalUrl = response.url?.absoluteString ?? req.url?.absoluteString ?? base
-        if let s = String(data: data, encoding: .utf8) { return (s, finalUrl) }
+    private static let searchSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 5
+        cfg.timeoutIntervalForResource = 5
+        return URLSession(configuration: cfg)
+    }()
+    private static let testSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 5
+        cfg.timeoutIntervalForResource = 5
+        return URLSession(configuration: cfg)
+    }()
+
+    func decodeResponseText(_ data: Data) -> String {
+        if let s = String(data: data, encoding: .utf8) { return s }
         let gb = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
             CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
-        if let s = String(data: data, encoding: gb) { return (s, finalUrl) }
-        return (String(decoding: data, as: UTF8.self), finalUrl)
+        if let s = String(data: data, encoding: gb) { return s }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// 带状态码与超时标记的请求（供测源与限时搜索使用）
+    func fetchTextDetailed(template: String, key: String = "", page: Int = 1, base: String = "",
+                           timeout: TimeInterval? = nil, useTestSession: Bool = false) async -> (text: String, finalUrl: String, statusCode: Int, timedOut: Bool)? {
+        guard var req = makeRequest(template: template, key: key, page: page, base: base) else { return nil }
+        if let timeout { req.timeoutInterval = timeout }
+        let session: URLSession = useTestSession ? Self.testSession : (timeout != nil ? Self.searchSession : URLSession.shared)
+        do {
+            let (data, response) = try await session.data(for: req)
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
+            let finalUrl = response.url?.absoluteString ?? req.url?.absoluteString ?? base
+            return (decodeResponseText(data), finalUrl, statusCode, false)
+        } catch let err as URLError where err.code == .timedOut {
+            return ("", req.url?.absoluteString ?? base, 0, true)
+        } catch {
+            return nil
+        }
+    }
+
+    /// 按模板发请求，返回 (响应文本, 最终 URL)
+    func fetchText(template: String, key: String = "", page: Int = 1, base: String = "") async -> (String, String)? {
+        guard let res = await fetchTextDetailed(template: template, key: key, page: page, base: base),
+              !res.timedOut else { return nil }
+        return (res.text, res.finalUrl)
     }
 
     // MARK: 书单 / 章节 / 播放地址
@@ -694,15 +812,61 @@ struct RuleEngine {
         return books
     }
 
-    func fetchExplore(template: String) async -> [Book]? {
+    func fetchExplore(template: String, sourceId: String? = nil, sourceName: String? = nil) async -> [Book]? {
         guard let (text, finalUrl) = await fetchText(template: template) else { return nil }
         let rules = (source.ruleExplore["bookList"] ?? "").isEmpty ? source.ruleSearch : source.ruleExplore
-        return parseBooks(text: text, finalUrl: finalUrl, rules: rules)
+        return parseBooks(text: text, finalUrl: finalUrl, rules: rules).map { b in
+            var copy = b; copy.sourceId = sourceId; copy.sourceName = sourceName; return copy
+        }
     }
 
-    func fetchSearch(keyword: String) async -> [Book]? {
-        guard let (text, finalUrl) = await fetchText(template: source.searchUrl, key: keyword) else { return nil }
-        return parseBooks(text: text, finalUrl: finalUrl, rules: source.ruleSearch)
+    func fetchSearch(keyword: String, sourceId: String? = nil, sourceName: String? = nil, timeout: TimeInterval? = nil) async -> [Book]? {
+        let res: (text: String, finalUrl: String, statusCode: Int, timedOut: Bool)?
+        if let timeout {
+            res = await fetchTextDetailed(template: source.searchUrl, key: keyword, timeout: timeout)
+        } else {
+            res = await fetchTextDetailed(template: source.searchUrl, key: keyword)
+        }
+        guard let res, !res.timedOut, (200...299).contains(res.statusCode) else { return nil }
+        return parseBooks(text: res.text, finalUrl: res.finalUrl, rules: source.ruleSearch).map { b in
+            var copy = b; copy.sourceId = sourceId; copy.sourceName = sourceName; return copy
+        }
+    }
+
+    /// 测源：真实发一次搜索（关键词 "三体"，5秒超时），校验拦截关键字与非空书籍结果
+    func testSearch() async -> (status: SourceTestStatus, latencyMs: Int) {
+        let start = Date()
+        let timeout = SearchConfig.singleSourceTimeoutSeconds
+        let res: (text: String, finalUrl: String, statusCode: Int, timedOut: Bool)? = await withTaskGroup(
+            of: (text: String, finalUrl: String, statusCode: Int, timedOut: Bool)?.self
+        ) { group in
+            group.addTask {
+                await self.fetchTextDetailed(template: self.source.searchUrl,
+                                             key: SearchConfig.testKeyword,
+                                             timeout: timeout,
+                                             useTestSession: true)
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                return ("", "", 0, true)
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+        let ms = max(1, Int(Date().timeIntervalSince(start) * 1000))
+        guard let res else { return (.invalid, ms) }
+        if res.timedOut { return (.timeout, ms) }
+        let blockKeywords = ["验证码", "请输入验证码", "内容已被屏蔽", "访问受限", "人机验证", "安全验证", "请完成验证"]
+        if blockKeywords.contains(where: { res.text.contains($0) }) {
+            return (.suspectedInvalid, ms)
+        }
+        guard (200...299).contains(res.statusCode) else { return (.invalid, ms) }
+        let parsed = parseBooks(text: res.text, finalUrl: res.finalUrl, rules: source.ruleSearch)
+        if parsed.isEmpty {
+            return (.suspectedInvalid, ms)
+        }
+        return (ms > 2500 ? .slow : .available, ms)
     }
 
     /// 章节时长：优先源里写的 duration 规则，其次 JSON 通用字段（duration 等）
@@ -826,13 +990,53 @@ struct RuleEngine {
 
 // MARK: - 引擎入口（未导入源一律不发请求）
 
-func fetchExploreBooks(template: String) async -> [Book]? {
-    guard let source = currentLegadoSource() else { return nil }
-    return await RuleEngine(source: source).fetchExplore(template: template)
+enum SearchConfig {
+    static let maxConcurrentSourceRequests = 10
+    static let singleSourceTimeoutSeconds: TimeInterval = 5.0
+    static let testKeyword = "三体"
 }
-func fetchSearchBooks(keyword: String) async -> [Book]? {
-    guard let source = currentLegadoSource() else { return nil }
-    return await RuleEngine(source: source).fetchSearch(keyword: keyword)
+
+func resolveSourceItem(for book: Book?) -> SourceItem? {
+    guard let book else { return nil }
+    return Store.shared.source(for: book)
+}
+
+func legadoSource(for book: Book?) -> LegadoSource? {
+    guard let item = resolveSourceItem(for: book) else { return nil }
+    return LegadoSource.parse(item.content)
+}
+
+func fetchExploreBooks(template: String, sourceItem: SourceItem, timeout: TimeInterval = SearchConfig.singleSourceTimeoutSeconds) async -> [Book]? {
+    guard let source = LegadoSource.parse(sourceItem.content) else { return nil }
+    let engine = RuleEngine(source: source)
+    return await withTaskGroup(of: [Book]?.self) { group in
+        group.addTask {
+            await engine.fetchExplore(template: template, sourceId: sourceItem.id, sourceName: sourceItem.displayName)
+        }
+        group.addTask {
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            return nil
+        }
+        let first = await group.next() ?? nil
+        group.cancelAll()
+        return first
+    }
+}
+func fetchSearchBooks(keyword: String, sourceItem: SourceItem, timeout: TimeInterval = SearchConfig.singleSourceTimeoutSeconds) async -> [Book]? {
+    guard let source = LegadoSource.parse(sourceItem.content) else { return nil }
+    let engine = RuleEngine(source: source)
+    return await withTaskGroup(of: [Book]?.self) { group in
+        group.addTask {
+            await engine.fetchSearch(keyword: keyword, sourceId: sourceItem.id, sourceName: sourceItem.displayName, timeout: timeout)
+        }
+        group.addTask {
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            return nil
+        }
+        let first = await group.next() ?? nil
+        group.cancelAll()
+        return first
+    }
 }
 /// 章节列表缓存：按源（id+内容哈希）+ 书 id 隔离，内存 + 磁盘双层。
 /// 打开选集先立即显示缓存，后台静默刷新新章，不闪骨架；刷新失败保留缓存。
@@ -845,8 +1049,9 @@ enum ChapterCache {
     private static var memory: [String: Entry] = [:]
     private static let lock = NSLock()
     private static func key(_ book: Book) -> String {
-        let sourceId = UserDefaults.standard.string(forKey: "currentSourceId") ?? ""
-        let content = UserDefaults.standard.string(forKey: "sourceContent") ?? ""
+        let item = resolveSourceItem(for: book)
+        let sourceId = item?.id ?? (book.sourceId ?? "")
+        let content = item?.content ?? ""
         var hash: UInt64 = 1469598103934665603
         for b in (sourceId + "\u{1}" + content + "\u{1}" + book.id).utf8 {
             hash = (hash ^ UInt64(b)) &* 1099511628211
@@ -902,7 +1107,7 @@ func fetchChapters(_ book: Book) async -> [Chapter] {
     await fetchChaptersWithIntro(book).chapters
 }
 func fetchChaptersWithIntro(_ book: Book) async -> (chapters: [Chapter], intro: String) {
-    guard let source = currentLegadoSource() else { return ([], book.intro) }
+    guard let source = legadoSource(for: book) else { return ([], book.intro) }
     // 大书几千集的目录解析（HTML/JSON 规则求值）移后台线程，不卡选集页打开动画
     let result = await Task.detached(priority: .userInitiated) {
         await RuleEngine(source: source).fetchChaptersWithIntro(book: book)
@@ -912,15 +1117,15 @@ func fetchChaptersWithIntro(_ book: Book) async -> (chapters: [Chapter], intro: 
     }
     return result
 }
-func fetchPlayURL(chapter: Chapter) async -> String? {
-    guard let source = currentLegadoSource() else { return nil }
+func fetchPlayURL(book: Book?, chapter: Chapter) async -> String? {
+    guard let source = legadoSource(for: book) else { return nil }
     return await RuleEngine(source: source).fetchPlayURL(chapter: chapter)
 }
 /// 只有集号时（续播/下载兜底）：先拉目录找到对应集再取播放地址
 func fetchPlayURL(book: Book, chapterId: Int) async -> String? {
     let list = await fetchChapters(book)
     guard let ch = list.first(where: { $0.id == chapterId }) else { return nil }
-    return await fetchPlayURL(chapter: ch)
+    return await fetchPlayURL(book: book, chapter: ch)
 }
 
 func documentsDir() -> URL {
@@ -1219,33 +1424,40 @@ final class Store: ObservableObject {
     static let shared = Store()
     @Published var shelf: [Book] = [] { didSet { save(shelf, "shelf") } }
     @Published var history: [HistoryItem] = [] { didSet { save(history, "history") } }
-    @Published var sourceName: String = UserDefaults.standard.string(forKey: "sourceName") ?? "未导入源" {
-        didSet { UserDefaults.standard.set(sourceName, forKey: "sourceName") }
-    }
-    @Published var sourceContent: String = UserDefaults.standard.string(forKey: "sourceContent") ?? "" {
-        didSet { UserDefaults.standard.set(sourceContent, forKey: "sourceContent") }
-    }
-    /// 多源管理：源列表 + 当前源 id。sourceName/sourceContent 是当前源的镜像，
-    /// 推荐重载/播放守卫/规则引擎全部读镜像，切换时同步更新。
+    /// 多源管理：已导入且启用的源都参与推荐与搜索；置顶源排在前面。
     @Published var sources: [SourceItem] = [] { didSet { save(sources, "sources") } }
-    @Published var currentSourceId: String = UserDefaults.standard.string(forKey: "currentSourceId") ?? "" {
-        didSet { UserDefaults.standard.set(currentSourceId, forKey: "currentSourceId") }
+    @Published var testingSourceIds: Set<String> = []
+    /// 推荐页选中的书源 id（"" 表示「全部」）
+    @Published var recommendSourceId: String = UserDefaults.standard.string(forKey: "recommendSourceId") ?? "" {
+        didSet { UserDefaults.standard.set(recommendSourceId, forKey: "recommendSourceId") }
     }
-    var currentSource: SourceItem? { sources.first { $0.id == currentSourceId } }
-    /// 当前源能否被规则引擎解析生效（未导入/格式不对为 false）
-    var sourceActive: Bool { currentSource?.isValid == true }
-    /// 当前源的推荐分类（来自源 exploreUrl；无分类则推荐页只显示搜索）
-    private var cachedExploreContent = "\u{1}"
-    private var cachedExploreCategories: [(String, String)] = []
-    var exploreCategories: [(String, String)] {
-        if cachedExploreContent != sourceContent {
-            cachedExploreContent = sourceContent
-            cachedExploreCategories = LegadoSource.parse(sourceContent)?.explore ?? []
+    var sortedSources: [SourceItem] {
+        sources.enumerated().sorted { a, b in
+            if a.element.isPinned != b.element.isPinned { return a.element.isPinned }
+            return a.offset < b.offset
+        }.map { $0.element }
+    }
+    var enabledSources: [SourceItem] { sortedSources.filter { $0.enabled && $0.isValid } }
+    /// 是否有至少一个已启用且合法的书源
+    var sourceActive: Bool { !enabledSources.isEmpty }
+    func exploreCategories(for sourceId: String) -> [(String, String)] {
+        if sourceId.isEmpty {
+            // 「全部」模式：聚合启用源的第一个分类或同名分类；只要有任意启用源含 explore 即可展示推荐
+            var seen = Set<String>()
+            var out: [(String, String)] = []
+            for s in enabledSources {
+                let cats = LegadoSource.parse(s.content)?.explore ?? []
+                for c in cats where seen.insert(c.0).inserted {
+                    out.append((c.0, c.0))
+                }
+            }
+            return out
         }
-        return cachedExploreCategories
+        guard let item = enabledSources.first(where: { $0.id == sourceId }) else { return [] }
+        return LegadoSource.parse(item.content)?.explore ?? []
     }
-    /// 首页推荐缓存：按源隔离持久化上次书单+分类，冷启动立即显示缓存、
-    /// 后台静默刷新，不闪骨架屏/空白；切源只读该源自己的缓存，源内容变了失效。
+    /// 首页推荐缓存：按所选源（或 "__ALL__"）隔离持久化上次书单+分类，
+    /// 切换书源/冷启动立即显示缓存、后台静默刷新。
     struct RecommendCacheEntry: Codable {
         var sourceId: String
         var sourceHash: String
@@ -1253,91 +1465,178 @@ final class Store: ObservableObject {
         var template: String
         var books: [Book]
     }
-    private var sourceContentHash: String {
+    private func hashForRecommendSource(_ sourceId: String) -> String {
+        let raw: String
+        if sourceId.isEmpty {
+            raw = enabledSources.map { "\($0.id):\($0.content)" }.joined(separator: "|")
+        } else {
+            raw = enabledSources.first(where: { $0.id == sourceId })?.content ?? ""
+        }
         var hash: UInt64 = 1469598103934665603
-        for b in sourceContent.utf8 { hash = (hash ^ UInt64(b)) &* 1099511628211 }
+        for b in raw.utf8 { hash = (hash ^ UInt64(b)) &* 1099511628211 }
         return String(hash, radix: 16)
     }
-    private var recommendCacheMemoKey = ""
-    private var recommendCacheMemo: RecommendCacheEntry?
-    func cachedRecommend() -> RecommendCacheEntry? {
-        let memoKey = "\(currentSourceId)|\(sourceContentHash)"
-        if recommendCacheMemoKey == memoKey { return recommendCacheMemo }
-        defer { recommendCacheMemoKey = memoKey }
-        guard sourceActive, !currentSourceId.isEmpty,
-              let d = UserDefaults.standard.data(forKey: "recommendCache"),
+    func cachedRecommend(for sourceId: String) -> RecommendCacheEntry? {
+        guard sourceActive else { return nil }
+        let key = sourceId.isEmpty ? "__ALL__" : sourceId
+        let expectedHash = hashForRecommendSource(sourceId)
+        guard let d = UserDefaults.standard.data(forKey: "recommendCache"),
               let map = try? JSONDecoder().decode([String: RecommendCacheEntry].self, from: d),
-              let entry = map[currentSourceId],
-              entry.sourceHash == sourceContentHash,
-              !entry.books.isEmpty,
-              exploreCategories.contains(where: { $0.0 == entry.category && $0.1 == entry.template })
-        else { recommendCacheMemo = nil; return nil }
-        recommendCacheMemo = entry
+              let entry = map[key],
+              entry.sourceHash == expectedHash,
+              !entry.books.isEmpty
+        else { return nil }
         return entry
     }
-    func saveRecommendCache(category: String, template: String, books: [Book]) {
-        guard sourceActive, !currentSourceId.isEmpty, !books.isEmpty else { return }
+    func saveRecommendCache(for sourceId: String, category: String, template: String, books: [Book]) {
+        guard sourceActive, !books.isEmpty else { return }
+        let key = sourceId.isEmpty ? "__ALL__" : sourceId
+        let expectedHash = hashForRecommendSource(sourceId)
         var map: [String: RecommendCacheEntry] = [:]
         if let d = UserDefaults.standard.data(forKey: "recommendCache"),
            let old = try? JSONDecoder().decode([String: RecommendCacheEntry].self, from: d) { map = old }
-        map[currentSourceId] = RecommendCacheEntry(
-            sourceId: currentSourceId, sourceHash: sourceContentHash,
-            category: category, template: template, books: Array(books.prefix(50)))
+        map[key] = RecommendCacheEntry(
+            sourceId: key, sourceHash: expectedHash,
+            category: category, template: template, books: Array(books.prefix(60)))
         if let d = try? JSONEncoder().encode(map) {
             UserDefaults.standard.set(d, forKey: "recommendCache")
         }
-        recommendCacheMemoKey = "\(currentSourceId)|\(sourceContentHash)"
-        recommendCacheMemo = map[currentSourceId]
     }
-    /// 把当前源同步到镜像（无当前源/格式不对时清空镜像，回到未导入状态）
-    func syncCurrentMirror() {
-        if let cur = currentSource, cur.isValid {
-            sourceName = cur.name
-            sourceContent = cur.content
-        } else {
-            sourceName = "未导入源"
-            sourceContent = ""
+    /// 导入新源：按源 URL / 名称 / 内容判重，重复跳过不堆积；返回 (提示, 新增源id, 是否重复)
+    func addSource(name: String, content: String) -> (message: String, addedId: String?, skippedDuplicate: Bool) {
+        let newBaseUrl = LegadoSource.parse(content)?.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isDup = sources.contains { existing in
+            if existing.content == content || existing.name == name { return true }
+            if !newBaseUrl.isEmpty,
+               let oldBase = LegadoSource.parse(existing.content)?.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+               !oldBase.isEmpty, oldBase == newBaseUrl {
+                return true
+            }
+            return false
         }
-    }
-    /// 点选切换当前源；格式不对的源不能生效，返回 false
-    @discardableResult
-    func activateSource(id: String) -> Bool {
-        guard let item = sources.first(where: { $0.id == id }), item.isValid else { return false }
-        currentSourceId = id
-        syncCurrentMirror()
-        return true
-    }
-    /// 导入新源进列表并设为当前生效源；同内容或同名重复导入时更新已有条目，不重复堆积
-    func addSource(name: String, content: String) -> String {
-        if let i = sources.firstIndex(where: { $0.content == content || $0.name == name }) {
-            sources[i].name = name
-            sources[i].content = content
-            sources[i].importedAt = Date()
-            let item = sources.remove(at: i)
-            sources.insert(item, at: 0)
-            activateSource(id: item.id)
-            return "导入成功：\(name)，已更新并生效（共 \(sources.count) 个源）"
+        if isDup {
+            return ("「\(name)」已存在，已跳过", nil, true)
         }
-        let item = SourceItem(id: UUID().uuidString, name: name, content: content, importedAt: Date())
+        let item = SourceItem(id: UUID().uuidString, name: name, content: content, importedAt: Date(), enabled: true)
         sources.insert(item, at: 0)
-        activateSource(id: item.id)
-        return "导入成功：\(name)，已生效（共 \(sources.count) 个源）"
+        return ("导入成功：\(name)（共 \(sources.count) 个源）", item.id, false)
     }
-    /// 删除单个源；删的是当前源则变为未导入状态（Root 监听后停播、推荐页空状态）
-    func deleteSource(id: String) {
-        let wasCurrent = (id == currentSourceId)
-        sources.removeAll { $0.id == id }
-        if wasCurrent {
-            currentSourceId = ""
-            syncCurrentMirror()
+    func toggleSourceEnabled(id: String) {
+        guard let i = sources.firstIndex(where: { $0.id == id }) else { return }
+        sources[i].enabled.toggle()
+        if recommendSourceId == id && !sources[i].enabled {
+            recommendSourceId = ""
         }
+    }
+    func toggleSourcePin(id: String) {
+        guard let i = sources.firstIndex(where: { $0.id == id }) else { return }
+        sources[i].isPinned.toggle()
+    }
+    func renameSource(id: String, alias: String) {
+        guard let i = sources.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        sources[i].alias = trimmed.isEmpty ? nil : trimmed
+    }
+    /// 一键禁用失效源（仅禁用不删除）
+    @discardableResult
+    func disableInvalidSources() -> Int {
+        var count = 0
+        for i in sources.indices {
+            if sources[i].enabled && (!sources[i].isValid || (sources[i].lastTestStatus?.isFailure == true)) {
+                sources[i].enabled = false
+                if recommendSourceId == sources[i].id { recommendSourceId = "" }
+                count += 1
+            }
+        }
+        return count
+    }
+    /// 删除单个源
+    func deleteSource(id: String) {
+        sources.removeAll { $0.id == id }
+        if recommendSourceId == id { recommendSourceId = "" }
     }
     /// 清除全部书源
     func clearSource() {
         sources = []
-        currentSourceId = ""
-        sourceName = "未导入源"
-        sourceContent = ""
+        recommendSourceId = ""
+    }
+    /// 删源或无匹配时：新书（有 sourceId）严格按自身源，不串源；旧书（无 sourceId）回退到旧 currentSourceId / 第一个可用源
+    func source(for book: Book) -> SourceItem? {
+        if let sid = book.sourceId, !sid.isEmpty {
+            return enabledSources.first(where: { $0.id == sid })
+        }
+        let legacyId = UserDefaults.standard.string(forKey: "currentSourceId") ?? ""
+        if !legacyId.isEmpty, let hit = enabledSources.first(where: { $0.id == legacyId }) {
+            return hit
+        }
+        return enabledSources.first
+    }
+    /// 批量测源（并发上限 10，单源 5 秒超时，结果持久化到 SourceItem）
+    func testSources(ids: [String]) async {
+        let targets = await MainActor.run {
+            let idSet = Set(ids)
+            let list = sources.filter { idSet.contains($0.id) }
+            testingSourceIds.formUnion(list.map(\.id))
+            return list
+        }
+        guard !targets.isEmpty else { return }
+        await withTaskGroup(of: (String, SourceTestStatus, Int).self) { group in
+            var iter = targets.makeIterator()
+            for _ in 0..<SearchConfig.maxConcurrentSourceRequests {
+                guard let item = iter.next() else { break }
+                group.addTask {
+                    guard let parsed = LegadoSource.parse(item.content) else {
+                        return (item.id, .invalid, 0)
+                    }
+                    let res = await RuleEngine(source: parsed).testSearch()
+                    return (item.id, res.status, res.latencyMs)
+                }
+            }
+            while let (id, status, ms) = await group.next() {
+                await MainActor.run {
+                    if let idx = self.sources.firstIndex(where: { $0.id == id }) {
+                        self.sources[idx].lastTestStatus = status
+                        self.sources[idx].lastTestLatencyMs = ms
+                        self.sources[idx].lastTestedAt = Date()
+                    }
+                    self.testingSourceIds.remove(id)
+                }
+                if let next = iter.next() {
+                    group.addTask {
+                        guard let parsed = LegadoSource.parse(next.content) else {
+                            return (next.id, .invalid, 0)
+                        }
+                        let res = await RuleEngine(source: parsed).testSearch()
+                        return (next.id, res.status, res.latencyMs)
+                    }
+                }
+            }
+        }
+    }
+    /// 全源并发搜索（最多 10 并发，单源 5 秒超时，先到先回调上屏）
+    func searchAllEnabledSources(keyword: String,
+                                 onBatch: @escaping @MainActor (SourceItem, [Book]?) -> Void) async {
+        let targets = await MainActor.run { enabledSources }
+        guard !targets.isEmpty else { return }
+        await withTaskGroup(of: (SourceItem, [Book]?).self) { group in
+            var iter = targets.makeIterator()
+            for _ in 0..<SearchConfig.maxConcurrentSourceRequests {
+                guard let item = iter.next() else { break }
+                group.addTask {
+                    let list = await fetchSearchBooks(keyword: keyword, sourceItem: item, timeout: SearchConfig.singleSourceTimeoutSeconds)
+                    return (item, list)
+                }
+            }
+            while let (item, list) = await group.next() {
+                await onBatch(item, list)
+                if let next = iter.next() {
+                    group.addTask {
+                        let list = await fetchSearchBooks(keyword: keyword, sourceItem: next, timeout: SearchConfig.singleSourceTimeoutSeconds)
+                        return (next, list)
+                    }
+                }
+            }
+        }
     }
     @Published var searchHistory: [String] = [] { didSet { save(searchHistory, "searchHistory") } }
     @Published var listened: Set<String> = [] { didSet { save(Array(listened), "listened") } }
@@ -1357,10 +1656,6 @@ final class Store: ObservableObject {
     @Published var defaultRate: Double = {
         let v = UserDefaults.standard.double(forKey: "defaultRate"); return v > 0 ? v : 1.0
     }() { didSet { UserDefaults.standard.set(defaultRate, forKey: "defaultRate") } }
-    /// 定时关闭默认时长：0=关闭，-1=本集结束，>0=分钟
-    @Published var defaultSleep: Int = UserDefaults.standard.integer(forKey: "defaultSleep") {
-        didSet { UserDefaults.standard.set(defaultSleep, forKey: "defaultSleep") }
-    }
     /// 耳机断开自动暂停（默认开）
     @Published var pauseOnHeadphoneDisconnect: Bool =
         UserDefaults.standard.object(forKey: "pauseOnHeadphoneDisconnect") as? Bool ?? true {
@@ -1410,8 +1705,9 @@ final class Store: ObservableObject {
     @Published var totalSeconds: Double = UserDefaults.standard.double(forKey: "totalSeconds")
 
     init() {
-        // 多源迁移：旧版单源（sourceContent/sourceName）自动变成列表第一条并设为当前源，
-        // 老用户升级不丢源、不需重新导入；旧的格式不对的源也进列表（可删除），但不生效。
+        UserDefaults.standard.removeObject(forKey: "defaultSleep")
+        // 多源迁移：旧版单源（sourceContent/sourceName）自动变成列表第一条并启用，
+        // 老用户升级不丢源、不需重新导入。
         sources = load("sources")
         if sources.isEmpty {
             let legacyContent = UserDefaults.standard.string(forKey: "sourceContent") ?? ""
@@ -1421,24 +1717,14 @@ final class Store: ObservableObject {
                 let item = SourceItem(id: UUID().uuidString,
                                       name: (legacyName.isEmpty || legacyName == "未导入源")
                                           ? (parsedName.isEmpty ? "已导入源" : parsedName) : legacyName,
-                                      content: legacyContent, importedAt: Date())
+                                      content: legacyContent, importedAt: Date(), enabled: true)
                 sources = [item]
-                currentSourceId = item.isValid ? item.id : ""
             }
         }
-        if let cur = currentSource, cur.isValid {
-            sourceName = cur.name
-            sourceContent = cur.content
-        } else {
-            currentSourceId = ""
-            sourceName = "未导入源"
-            sourceContent = ""
-        }
-        // init 内赋值不触发 didSet，手动持久化迁移结果
         save(sources, "sources")
-        UserDefaults.standard.set(currentSourceId, forKey: "currentSourceId")
-        UserDefaults.standard.set(sourceName, forKey: "sourceName")
-        UserDefaults.standard.set(sourceContent, forKey: "sourceContent")
+        if !recommendSourceId.isEmpty && !enabledSources.contains(where: { $0.id == recommendSourceId }) {
+            recommendSourceId = ""
+        }
         shelf = load("shelf")
         history = load("history")
         // 启动时按最近播放时间给书架排序，没听过的保持原顺序排后面
@@ -1474,23 +1760,45 @@ final class Store: ObservableObject {
               let v = try? JSONDecoder().decode([T].self, from: d) else { return [] }
         return v
     }
+    /// 书名+作者匹配键（换源/重导后同书进度与收藏自动继承）
+    func bookKey(_ b: Book) -> String {
+        let t = b.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let a = b.author.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(t)|\(a)"
+    }
+    func isSameBook(_ a: Book, _ b: Book) -> Bool {
+        if a.id == b.id { return true }
+        let ta = a.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tb = b.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ta.isEmpty, ta == tb else { return false }
+        return bookKey(a) == bookKey(b)
+    }
+    func isOnShelf(_ b: Book) -> Bool {
+        shelf.contains { isSameBook($0, b) }
+    }
     func toggleShelf(_ b: Book) {
-        if let i = shelf.firstIndex(where: { $0.id == b.id }) { shelf.remove(at: i) } else { shelf.insert(b, at: 0) }
+        if shelf.contains(where: { isSameBook($0, b) }) {
+            shelf.removeAll { isSameBook($0, b) }
+        } else {
+            shelf.insert(b, at: 0)
+        }
     }
     func record(_ b: Book, _ ch: Chapter) {
         var h = history
-        h.removeAll { $0.book.id == b.id }
+        h.removeAll { isSameBook($0.book, b) }
         h.insert(HistoryItem(book: b, chapterId: ch.id, chapterTitle: ch.title, date: Date()), at: 0)
         history = h // 一次赋值只触发一次持久化
         if !listened.contains("\(b.id)-\(ch.id)") { listened.insert("\(b.id)-\(ch.id)") }
         // 书架排序：最近听的排前面（播放时把这本书挪到书架顶部）
-        if let i = shelf.firstIndex(where: { $0.id == b.id }), i > 0 {
+        if let i = shelf.firstIndex(where: { isSameBook($0, b) }), i > 0 {
             var book = shelf.remove(at: i)
             if b.count > book.count { book.count = b.count }
             shelf.insert(book, at: 0)
         }
     }
-    func lastChapter(_ b: Book) -> HistoryItem? { history.first { $0.book.id == b.id } }
+    func lastChapter(_ b: Book) -> HistoryItem? {
+        history.first { $0.book.id == b.id } ?? history.first { isSameBook($0.book, b) }
+    }
     func addSearch(_ kw: String) {
         let k = kw.trimmingCharacters(in: .whitespaces)
         guard !k.isEmpty else { return }
@@ -1564,13 +1872,13 @@ final class Store: ObservableObject {
             shelf: shelf,
             history: history,
             sources: sources,
-            currentSourceId: currentSourceId,
+            currentSourceId: nil,
             searchHistory: searchHistory,
             listened: Array(listened),
             knownCount: knownCount,
             settings: BackupSettings(
                 skipIntro: skipIntro, skipOutro: skipOutro, volumeBalance: volumeBalance,
-                defaultRate: defaultRate, defaultSleep: defaultSleep,
+                defaultRate: defaultRate, defaultSleep: nil,
                 pauseOnHeadphoneDisconnect: pauseOnHeadphoneDisconnect,
                 showEpisodeInNowPlaying: showEpisodeInNowPlaying,
                 downloadWiFiOnly: downloadWiFiOnly, appearanceMode: appearanceMode,
@@ -1623,12 +1931,9 @@ final class Store: ObservableObject {
                 seen.insert(item.id)
                 return item
             }
-            if let cid = backup.currentSourceId {
-                currentSourceId = sources.contains(where: { $0.id == cid }) ? cid : ""
-            } else {
-                currentSourceId = sources.first(where: { $0.isValid })?.id ?? ""
+            if !recommendSourceId.isEmpty && !enabledSources.contains(where: { $0.id == recommendSourceId }) {
+                recommendSourceId = ""
             }
-            syncCurrentMirror()
         }
         if let v = backup.searchHistory {
             var seen = Set<String>()
@@ -1641,7 +1946,7 @@ final class Store: ObservableObject {
             if let v = s.skipOutro { skipOutro = min(max(v, 0), 120) }
             if let v = s.volumeBalance { volumeBalance = v }
             if let v = s.defaultRate { defaultRate = [0.75, 1.0, 1.25, 1.5, 2.0].contains(v) ? v : 1.0 }
-            if let v = s.defaultSleep { defaultSleep = [0, 15, 30, 60, -1].contains(v) ? v : 0 }
+            // 旧备份 defaultSleep 字段保留解码兼容，但不再应用生效
             if let v = s.pauseOnHeadphoneDisconnect { pauseOnHeadphoneDisconnect = v }
             if let v = s.showEpisodeInNowPlaying { showEpisodeInNowPlaying = v }
             if let v = s.downloadWiFiOnly { downloadWiFiOnly = v }
@@ -1704,10 +2009,17 @@ final class Player: ObservableObject {
     @Published var book: Book?
     @Published var rate: Float = 1.0
     @Published var sleepMinutes: Int = 0 // 0=关闭, -1=本集结束, >0=分钟
+    @Published var sleepRemainingSeconds: Int = 0
+    @Published var sleepHint = ""
+    @Published var playError = ""
     @Published var downloading = false
     @Published var downloadMsg = ""
     var timer: Timer?
-    var sleepTimer: Timer?
+    var sleepTickTimer: Timer?
+    var sleepEndDate: Date?
+    var sleepPausedRemaining: TimeInterval?
+    var itemRetryCount = 0
+    var activePlayURLIsPrecache = false
     var av: AVPlayer?
     var chapters: [Chapter] = []
     var index = 0
@@ -1765,6 +2077,9 @@ final class Player: ObservableObject {
         audioObservers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
             self?.handleRouteChange(n)
         })
+        audioObservers.append(nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshSleepCountdown()
+        })
     }
     deinit {
         audioObservers.forEach { NotificationCenter.default.removeObserver($0) }
@@ -1803,6 +2118,7 @@ final class Player: ObservableObject {
         av.play()
         av.rate = rate
         playing = true
+        resumeSleepTimer()
         saveResume()
         updateNowPlaying() // 单次赋值带齐缓存封面，锁屏封面不闪
     }
@@ -1816,6 +2132,7 @@ final class Player: ObservableObject {
                 wasPlayingBeforeInterruption = true
                 av?.pause()
                 playing = false
+                pauseSleepTimer()
                 saveResume()
                 updateNowPlaying()
             }
@@ -1840,6 +2157,7 @@ final class Player: ObservableObject {
                 wasPlayingBeforeSecondaryAudio = true
                 av?.pause()
                 playing = false
+                pauseSleepTimer()
                 saveResume()
                 updateNowPlaying()
             }
@@ -1860,6 +2178,7 @@ final class Player: ObservableObject {
             if playing {
                 av?.pause()
                 playing = false
+                pauseSleepTimer()
                 saveResume()
                 updateNowPlaying()
             }
@@ -1876,10 +2195,16 @@ final class Player: ObservableObject {
         clearAutoResumeFlags() // 清除源停播后，打断结束不要自动恢复
         saveResume()
         av?.pause()
+        av?.volume = 1.0
         av = nil
         timer?.invalidate(); timer = nil
-        sleepTimer?.invalidate(); sleepTimer = nil
+        sleepTickTimer?.invalidate(); sleepTickTimer = nil
+        sleepEndDate = nil
+        sleepPausedRemaining = nil
         sleepMinutes = 0
+        sleepRemainingSeconds = 0
+        sleepHint = ""
+        playError = ""
         playing = false
         book = nil
         title = ""
@@ -1944,20 +2269,38 @@ final class Player: ObservableObject {
             await load()
         }
     }
+    func resumeHistory(_ h: HistoryItem) {
+        guard store?.sourceActive == true else { return }
+        applyDefaultRateOnLoad = true
+        self.book = h.book
+        self.currentChapterId = h.chapterId
+        Task {
+            let list = await fetchChapters(h.book)
+            await MainActor.run {
+                guard !list.isEmpty else { return }
+                self.chapters = list
+                self.index = list.firstIndex(where: { $0.id == h.chapterId }) ?? 0
+            }
+            if !list.isEmpty { await load() }
+        }
+    }
 
-    func load() async {
+    func load(isRetry: Bool = false) async {
         guard store?.sourceActive == true else { return }
         guard let book, chapters.indices.contains(index) else { return }
         let ch = chapters[index]
-        let savedBookId = (try? JSONDecoder().decode(Book.self, from: UserDefaults.standard.data(forKey: "lastBook") ?? Data()))?.id
+        let savedBook = try? JSONDecoder().decode(Book.self, from: UserDefaults.standard.data(forKey: "lastBook") ?? Data())
         let savedChapterId = UserDefaults.standard.integer(forKey: "lastChapterId")
         let savedPosition = UserDefaults.standard.double(forKey: "lastPosition")
+        let isSameSavedBook = savedBook != nil && (savedBook?.id == book.id || store?.isSameBook(savedBook!, book) == true)
         await MainActor.run {
+            if !isRetry { itemRetryCount = 0 }
+            playError = ""
             title = ch.title
             currentChapterId = ch.id
             // 总时长先用章节自带时长、进度先定位续播位置，不等音频流加载完才显示
             duration = ch.duration
-            if savedBookId == book.id && savedChapterId == ch.id && savedPosition > 5 {
+            if isSameSavedBook && savedChapterId == ch.id && savedPosition > 5 {
                 current = savedPosition
             } else {
                 current = 0
@@ -1970,23 +2313,39 @@ final class Player: ObservableObject {
         await MainActor.run {
             if preloadKey != thisKey { cancelPreload(clearFiles: false) }
             if currentCacheKey != thisKey { cancelCurrentCache() } // 切走的集不再缓存
-            // 听过的缓存及时删：只留新当前集 + 它的下一集，刚听完/切走的集立即清掉
-            pruneEpisodeCache()
+            enforceAudioCacheLimit()
         }
         let local = localFileURL(bookId: book.id, chapterId: ch.id)
         let precached = precacheFileURL(bookId: book.id, chapterId: ch.id)
         var url: URL?
+        var fromPrecache = false
         if FileManager.default.fileExists(atPath: local.path) {
             url = local // 用户主动下载优先
         } else if FileManager.default.fileExists(atPath: precached.path) {
-            url = precached // 本集已缓存（当前集缓存/提前缓存）：直接播本地，不重新加载
-            pruneEpisodeCache() // 只留当前集 + 下一集，其余听过的缓存删掉
-        } else if let s = await fetchPlayURL(chapter: ch) {
-            url = URL(string: s)
+            url = precached // 本集已缓存（当前集缓存/提前缓存）：直接播本地，弱网优先
+            fromPrecache = true
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: precached.path)
+            await MainActor.run { enforceAudioCacheLimit() }
+        } else {
+            for attempt in 1...3 {
+                if let s = await fetchPlayURL(book: book, chapter: ch), let parsed = URL(string: s) {
+                    url = parsed
+                    break
+                }
+                if attempt < 3 { try? await Task.sleep(nanoseconds: 800_000_000) }
+            }
         }
-        guard let playURL = url else { return }
+        guard let playURL = url else {
+            await MainActor.run {
+                playing = false
+                pauseSleepTimer()
+                playError = "无法获取音频地址（已重试3次），可重试或换源播放"
+                updateNowPlaying()
+            }
+            return
+        }
         var startAt: Double = 0
-        if savedBookId == book.id && savedChapterId == ch.id && savedPosition > 5 {
+        if isSameSavedBook && savedChapterId == ch.id && savedPosition > 5 {
             startAt = savedPosition
         } else if let store = store, store.skipIntro > 0 {
             startAt = Double(store.skipIntro)
@@ -2000,6 +2359,7 @@ final class Player: ObservableObject {
             }
             activateAudioSession()
             outroTriggered = false // 新的一集播放器已启动，重新允许片尾跳过触发一次
+            activePlayURLIsPrecache = fromPrecache
             av = AVPlayer(url: playURL)
             av?.volume = 1.0
             if startAt > 0 {
@@ -2009,6 +2369,7 @@ final class Player: ObservableObject {
             av?.play()
             av?.rate = rate
             playing = true
+            resumeSleepTimer()
             saveResume()
             updateNowPlaying()
             startTimer()
@@ -2027,6 +2388,10 @@ final class Player: ObservableObject {
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self, let av = self.av else { return }
+            if av.currentItem?.status == .failed {
+                self.handlePlaybackFailure()
+                return
+            }
             // 进度节流：0.5 秒一跳，数值没变就不发布，避免全页重绘
             let t = av.currentTime().seconds
             if t.isFinite && abs(t - self.current) > 0.01 { self.current = t }
@@ -2035,9 +2400,24 @@ final class Player: ObservableObject {
                 let hadDuration = self.duration > 0
                 if abs(d - self.duration) > 0.01 { self.duration = d }
                 // 总时长刚拿到时补更新一次锁屏（之后靠系统推算，不再定时刷新）
-                if !hadDuration { self.updateNowPlaying(); self.saveResume() }
+                if !hadDuration {
+                    self.updateNowPlaying()
+                    self.saveResume()
+                    if self.sleepMinutes == -1 {
+                        self.refreshEndOfChapterSleep(duration: d, position: self.current)
+                    }
+                }
                 let p = self.current / d
                 if abs(p - self.progress) > 0.0005 { self.progress = p }
+            }
+            if self.sleepMinutes == -1, self.sleepEndDate == nil, self.playing, d.isFinite, d > 0 {
+                let rem = max(0, d - self.current)
+                self.sleepRemainingSeconds = Int(ceil(rem))
+                if rem <= 15 && self.current > 5 {
+                    self.av?.volume = Float(max(0.05, rem / 15.0))
+                } else if self.av?.volume != 1.0 {
+                    self.av?.volume = 1.0
+                }
             }
             // 自动跳过片尾：距结尾 <= 设置秒数时自动下一集（只触发一次；
             // 手动拖进片尾区已在 seek/skip 里抑制，不与拖动/定时冲突）
@@ -2073,32 +2453,68 @@ final class Player: ObservableObject {
             }
         }
     }
-    func handleEnded() {
-        // 本集已听完：先记下，停播分支立即删它的缓存；切下一集分支由 load() 清理
-        let finishedBookId = book?.id
-        let finishedChapterId = currentChapterId
-        if sleepMinutes == -1 {
-            if let finishedBookId, finishedChapterId > 0 {
-                deletePrecache(bookId: finishedBookId, chapterId: finishedChapterId)
+    func handlePlaybackFailure() {
+        av?.pause()
+        if activePlayURLIsPrecache, let book, currentChapterId > 0 {
+            deletePrecache(bookId: book.id, chapterId: currentChapterId)
+            activePlayURLIsPrecache = false
+        }
+        if itemRetryCount < 3 {
+            itemRetryCount += 1
+            Task {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                await self.load(isRetry: true)
             }
-            clearAutoResumeFlags() // 定时到点停播后不要被打断结束误恢复
-            sleepMinutes = 0
+        } else {
             playing = false
+            pauseSleepTimer()
+            playError = "音频播放失败（已重试3次），可重试或换源播放"
+            updateNowPlaying()
+        }
+    }
+    func switchBookSource(to newBook: Book) {
+        guard store?.sourceActive == true else { return }
+        let targetIndex = max(0, index)
+        let targetPosition = current
+        av?.pause()
+        playing = false
+        playError = ""
+        Task {
+            let list = await fetchChapters(newBook)
+            await MainActor.run {
+                guard !list.isEmpty else {
+                    self.playError = "新书源暂无章节，请换其他书源"
+                    return
+                }
+                self.book = newBook
+                self.chapters = list
+                self.index = min(targetIndex, list.count - 1)
+                if let d = try? JSONEncoder().encode(newBook) {
+                    UserDefaults.standard.set(d, forKey: "lastBook")
+                }
+                UserDefaults.standard.set(list[self.index].id, forKey: "lastChapterId")
+                UserDefaults.standard.set(targetPosition, forKey: "lastPosition")
+            }
+            if !chapters.isEmpty { await load() }
+        }
+    }
+    func handleEnded() {
+        // 已播完章节保留在 LRU 缓存上限内，不立即删除
+        if sleepMinutes == -1 {
+            clearAutoResumeFlags() // 定时到点停播后不要被打断结束误恢复
+            stopBySleep()
             current = 0; progress = 0
             saveResume()
-            updateNowPlaying()
             return
         }
         if index + 1 < chapters.count {
             next()
         } else {
-            // 没有下一集：停播并删掉刚听完这集的缓存（自然播完/片尾跳过到最后一集都走这里）
-            if let finishedBookId, finishedChapterId > 0 {
-                deletePrecache(bookId: finishedBookId, chapterId: finishedChapterId)
-            }
             clearAutoResumeFlags()
             av?.pause()
+            av?.volume = 1.0
             playing = false
+            pauseSleepTimer()
             saveResume()
             updateNowPlaying()
             deactivateAudioSession()
@@ -2112,12 +2528,14 @@ final class Player: ObservableObject {
             cancelPreload(clearFiles: false) // 暂停取消在途预缓存（已缓存好的文件保留，恢复播放可再触发）
             av?.pause()
             playing = false
+            pauseSleepTimer()
             deactivateAudioSession()
         } else {
             clearAutoResumeFlags()
             guard activateAudioSession() else { playing = false; updateNowPlaying(); return }
             av?.play(); av?.rate = rate
             playing = true
+            resumeSleepTimer()
         }
         saveResume()
         updateNowPlaying()
@@ -2135,6 +2553,9 @@ final class Player: ObservableObject {
         av.seek(to: CMTime(seconds: target, preferredTimescale: 600))
         current = target
         updateOutroSuppression(target: target)
+        if sleepMinutes == -1, duration > 0 {
+            refreshEndOfChapterSleep(duration: duration, position: target)
+        }
         updateNowPlaying(elapsedOverride: target)
     }
     /// 手动拖动/快进落点在片尾区内则抑制片尾跳过（尊重手动定位），拖回片尾区外则重新允许
@@ -2149,6 +2570,9 @@ final class Player: ObservableObject {
         current = target
         progress = f
         updateOutroSuppression(target: target)
+        if sleepMinutes == -1 {
+            refreshEndOfChapterSleep(duration: duration, position: target)
+        }
         saveResume()
         updateNowPlaying(elapsedOverride: target)
     }
@@ -2157,22 +2581,135 @@ final class Player: ObservableObject {
         if playing { av?.rate = r }
         updateNowPlaying()
     }
-    func setSleep(_ minutes: Int) {
-        sleepMinutes = minutes
-        sleepTimer?.invalidate()
-        sleepTimer = nil
-        if minutes > 0 {
-            sleepTimer = Timer.scheduledTimer(withTimeInterval: Double(minutes) * 60, repeats: false) { [weak self] _ in
-                guard let self else { return }
-                self.clearAutoResumeFlags() // 睡眠定时停播后不要自动恢复
-                self.av?.pause()
-                self.deactivateAudioSession()
-                self.playing = false
-                self.sleepMinutes = 0
-                self.saveResume()
-                self.updateNowPlaying()
-            }
+    func formatSleepCountdown() -> String? {
+        guard sleepMinutes != 0 else { return nil }
+        let sec: Int
+        if let end = sleepEndDate {
+            sec = max(0, Int(ceil(end.timeIntervalSinceNow)))
+        } else if let paused = sleepPausedRemaining {
+            sec = max(0, Int(ceil(paused)))
+        } else {
+            sec = max(0, sleepRemainingSeconds)
         }
+        if sec >= 3600 {
+            return String(format: "%d:%02d:%02d", sec / 3600, (sec % 3600) / 60, sec % 60)
+        }
+        return String(format: "%02d:%02d", sec / 60, sec % 60)
+    }
+    private func refreshEndOfChapterSleep(duration d: Double, position pos: Double) {
+        guard sleepMinutes == -1, d > 0 else { return }
+        let rem = max(0, d - pos)
+        let capped = min(rem, 7200)
+        sleepHint = rem > 7200 ? "当前章剩余超2小时，已按最多2小时兜底关闭" : ""
+        sleepRemainingSeconds = Int(ceil(capped))
+        if playing {
+            sleepEndDate = Date().addingTimeInterval(capped)
+            sleepPausedRemaining = nil
+            startSleepTickTimer()
+        } else {
+            sleepEndDate = nil
+            sleepPausedRemaining = capped
+        }
+    }
+    func setSleep(_ minutes: Int) {
+        sleepTickTimer?.invalidate()
+        sleepTickTimer = nil
+        sleepEndDate = nil
+        sleepPausedRemaining = nil
+        sleepHint = ""
+        av?.volume = 1.0
+        sleepMinutes = minutes
+        if minutes > 0 {
+            let total = TimeInterval(minutes) * 60
+            sleepRemainingSeconds = Int(total)
+            if playing {
+                sleepEndDate = Date().addingTimeInterval(total)
+                startSleepTickTimer()
+            } else {
+                sleepPausedRemaining = total
+            }
+        } else if minutes == -1 {
+            let itemDur = av?.currentItem?.duration.seconds ?? 0
+            let chDur = chapters.indices.contains(index) ? chapters[index].duration : 0
+            let effDur = (itemDur.isFinite && itemDur > 0) ? itemDur : (duration > 0 ? duration : chDur)
+            if effDur > 0 {
+                refreshEndOfChapterSleep(duration: effDur, position: current)
+            } else {
+                sleepHint = "当前章时长未知，已按最多2小时兜底关闭"
+                let cap: TimeInterval = 7200
+                sleepRemainingSeconds = Int(cap)
+                if playing {
+                    sleepEndDate = Date().addingTimeInterval(cap)
+                    startSleepTickTimer()
+                } else {
+                    sleepPausedRemaining = cap
+                }
+            }
+        } else {
+            sleepRemainingSeconds = 0
+        }
+    }
+    func pauseSleepTimer() {
+        sleepTickTimer?.invalidate()
+        sleepTickTimer = nil
+        av?.volume = 1.0
+        if let end = sleepEndDate {
+            sleepPausedRemaining = max(1, end.timeIntervalSinceNow)
+            sleepEndDate = nil
+            sleepRemainingSeconds = Int(ceil(sleepPausedRemaining ?? 0))
+        }
+    }
+    func resumeSleepTimer() {
+        guard sleepMinutes != 0 else { return }
+        if let rem = sleepPausedRemaining {
+            sleepEndDate = Date().addingTimeInterval(rem)
+            sleepPausedRemaining = nil
+            sleepRemainingSeconds = Int(ceil(rem))
+        }
+        if sleepEndDate != nil || sleepMinutes == -1 {
+            startSleepTickTimer()
+        }
+    }
+    func startSleepTickTimer() {
+        sleepTickTimer?.invalidate()
+        sleepTickTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.refreshSleepCountdown()
+        }
+    }
+    func refreshSleepCountdown() {
+        guard sleepMinutes != 0 else { return }
+        if let end = sleepEndDate {
+            guard playing else { return }
+            let rem = end.timeIntervalSinceNow
+            if rem <= 0 {
+                stopBySleep()
+            } else {
+                sleepRemainingSeconds = Int(ceil(rem))
+                if rem <= 15 {
+                    av?.volume = Float(max(0.05, rem / 15.0))
+                } else if av?.volume != 1.0 {
+                    av?.volume = 1.0
+                }
+            }
+        } else if let paused = sleepPausedRemaining {
+            sleepRemainingSeconds = Int(ceil(paused))
+        }
+    }
+    func stopBySleep() {
+        clearAutoResumeFlags()
+        sleepTickTimer?.invalidate()
+        sleepTickTimer = nil
+        sleepEndDate = nil
+        sleepPausedRemaining = nil
+        sleepMinutes = 0
+        sleepRemainingSeconds = 0
+        sleepHint = ""
+        av?.pause()
+        av?.volume = 1.0
+        deactivateAudioSession()
+        playing = false
+        saveResume()
+        updateNowPlaying()
     }
     /// 取消提前缓存：在途任务取消；clearFiles 时连已缓存文件一起清（关开关/清源）。
     /// 暂停/切集只取消任务不清文件，已缓存好的下一集切过去仍可直接播。
@@ -2252,9 +2789,7 @@ final class Player: ObservableObject {
             guard await self?.downloadEpisodeToCache(remoteURL: remoteURL, dest: dest) == true else { return }
             await MainActor.run {
                 guard let self else { return }
-                // 已切走才写完的旧集缓存：按当前集 + 下一集清理，听过的立即删
-                guard self.currentCacheKey == key else { self.pruneEpisodeCache(); return }
-                self.pruneEpisodeCache(extraKeep: [dest])
+                guard self.currentCacheKey == key else { self.enforceAudioCacheLimit(); return }
                 self.enforceAudioCacheLimit() // 超上限删最旧，正在播的保留
             }
         }
@@ -2276,16 +2811,13 @@ final class Player: ObservableObject {
         preloadKey = key
         let bookId = book.id
         preloadTask = Task { [weak self] in
-            guard let s = await fetchPlayURL(chapter: next), let url = URL(string: s) else { return }
+            guard let s = await fetchPlayURL(book: book, chapter: next), let url = URL(string: s) else { return }
             guard await self?.downloadEpisodeToCache(remoteURL: url, dest: dest) == true else { return }
             await MainActor.run {
                 guard let self else { return }
-                // 已切走才写完的预缓存：按新当前集 + 下一集清理，不留听过的
                 guard !Task.isCancelled, self.preloadKey == key,
-                      self.book?.id == bookId else { self.pruneEpisodeCache(); return }
-                // 只留正在播的当前集与刚预缓存好的下一集
-                self.pruneEpisodeCache(extraKeep: [dest])
-                self.enforceAudioCacheLimit() // 超上限删最旧（下一集超限会被删），正在播的保留
+                      self.book?.id == bookId else { self.enforceAudioCacheLimit(); return }
+                self.enforceAudioCacheLimit() // 超上限删最旧，正在播的保留
             }
         }
     }
@@ -2307,7 +2839,7 @@ final class Player: ObservableObject {
             var ok = false
             let playString: String?
             if let chapter, !chapter.url.isEmpty {
-                playString = await fetchPlayURL(chapter: chapter)
+                playString = await fetchPlayURL(book: book, chapter: chapter)
             } else {
                 playString = await fetchPlayURL(book: book, chapterId: chapterId)
             }
@@ -2391,27 +2923,41 @@ final class Player: ObservableObject {
                 guard let self, self.store?.sourceActive == true else { return .commandFailed }
                 self.clearAutoResumeFlags()
                 if self.av == nil { self.resumePlay() }
-                else if self.activateAudioSession() { self.av?.play(); self.av?.rate = self.rate; self.playing = true; self.updateNowPlaying() }
+                else if self.activateAudioSession() { self.av?.play(); self.av?.rate = self.rate; self.playing = true; self.resumeSleepTimer(); self.updateNowPlaying() }
                 else { self.playing = false; self.updateNowPlaying(); return .commandFailed }
                 return .success
             }
             c.pauseCommand.addTarget { [weak self] _ in
                 guard let self else { return .commandFailed }
                 self.clearAutoResumeFlags() // 锁屏手动暂停后不要误恢复
-                self.av?.pause(); self.playing = false; self.deactivateAudioSession(); self.saveResume(); self.updateNowPlaying()
+                self.av?.pause(); self.playing = false; self.pauseSleepTimer(); self.deactivateAudioSession(); self.saveResume(); self.updateNowPlaying()
                 return .success
             }
             c.nextTrackCommand.addTarget { [weak self] _ in self?.next(); return .success }
             c.previousTrackCommand.addTarget { [weak self] _ in self?.prev(); return .success }
+            c.skipForwardCommand.isEnabled = true
+            c.skipForwardCommand.preferredIntervals = [15]
+            c.skipForwardCommand.addTarget { [weak self] event in
+                let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
+                self?.skip(interval)
+                return .success
+            }
+            c.skipBackwardCommand.isEnabled = true
+            c.skipBackwardCommand.preferredIntervals = [15]
+            c.skipBackwardCommand.addTarget { [weak self] event in
+                let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
+                self?.skip(-interval)
+                return .success
+            }
         }
     }
 }
 
 // MARK: - Source import
 
-/// 解析源内容（JSON / JS / 纯文本）。成功返回提示并保存原文；失败返回明确原因。
-func importSourceData(_ data: Data, filename: String, store: Store) -> String {
-    guard !data.isEmpty else { return "导入失败：文件是空的" }
+/// 解析源内容（JSON / JS / 纯文本）。返回提示文案与新增源 id 列表（用于自动测源）。
+func importSourceData(_ data: Data, filename: String, store: Store) -> (message: String, addedIds: [String]) {
+    guard !data.isEmpty else { return ("导入失败：文件是空的", []) }
     // 去 BOM，依次尝试 utf8 / utf16
     var bytes = data
     if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { bytes = Data(bytes.dropFirst(3)) }
@@ -2419,17 +2965,17 @@ func importSourceData(_ data: Data, filename: String, store: Store) -> String {
         ?? String(data: bytes, encoding: .utf16)
         ?? String(decoding: bytes, as: UTF8.self)
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return "导入失败：内容为空" }
+    guard !trimmed.isEmpty else { return ("导入失败：内容为空", []) }
     // 通用规则引擎：任意 Legado 格式 JSON 书源都可导入并按源内规则运行；
     // 只有格式不对（缺 searchUrl / ruleSearch 等关键字段）才拒绝，不保存不启用。
     guard let obj = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) else {
-        return "源格式不支持：需要 Legado 格式 JSON 书源（包含 searchUrl 和 ruleSearch）"
+        return ("源格式不支持：需要 Legado 格式 JSON 书源（包含 searchUrl 和 ruleSearch）", [])
     }
     let dicts: [[String: Any]]
     if let arr = obj as? [[String: Any]] { dicts = arr }
     else if let d = obj as? [String: Any] { dicts = [d] }
     else { dicts = [] }
-    // 数组里可能有多个源：合法的全部进列表，第一个设为当前生效
+    // 数组里可能有多个源：合法的全部进列表，跳过重复源
     var valid: [(name: String, content: String)] = []
     for d in dicts {
         guard let data = try? JSONSerialization.data(withJSONObject: d),
@@ -2448,20 +2994,27 @@ func importSourceData(_ data: Data, filename: String, store: Store) -> String {
         valid.append((name, content))
     }
     guard !valid.isEmpty else {
-        return "源格式不支持：需要 Legado 格式 JSON 书源（包含 searchUrl 和 ruleSearch）"
+        return ("源格式不支持：需要 Legado 格式 JSON 书源（包含 searchUrl 和 ruleSearch）", [])
     }
-    // 倒序加入，使文件里的第一个源最后被设为当前并排在列表顶部
-    var message = ""
+    var addedIds: [String] = []
+    var skipped = 0
+    var lastSingleMsg = ""
     for item in valid.reversed() {
-        message = store.addSource(name: item.name, content: item.content)
+        let res = store.addSource(name: item.name, content: item.content)
+        lastSingleMsg = res.message
+        if let aid = res.addedId { addedIds.append(aid) }
+        if res.skippedDuplicate { skipped += 1 }
     }
-    if valid.count > 1 {
-        return "导入成功：共 \(valid.count) 个源，已生效「\(valid[0].name)」"
+    if valid.count == 1 {
+        return (lastSingleMsg + (addedIds.isEmpty ? "" : "，正在自动测试…"), addedIds)
     }
-    return message
+    var msg = "导入完成：新增 \(addedIds.count) 个源"
+    if skipped > 0 { msg += "，已存在跳过 \(skipped) 个" }
+    if !addedIds.isEmpty { msg += "，正在自动测试…" }
+    return (msg, addedIds)
 }
 
-func importSource(_ url: URL, store: Store) -> String {
+func importSource(_ url: URL, store: Store) -> (message: String, addedIds: [String]) {
     // 文档选择器 asCopy: true 时文件已复制进 App 沙盒，可直接读；
     // 仍保留安全作用域 + NSFileCoordinator 兜底，兼容其他来源的 URL。
     let scoped = url.startAccessingSecurityScopedResource()
@@ -2474,7 +3027,7 @@ func importSource(_ url: URL, store: Store) -> String {
         }
     }
     guard let data, !data.isEmpty else {
-        return "导入失败：读不到「\(url.lastPathComponent)」，请确认文件已下载到本机（不是仅 iCloud 占位），或换粘贴/链接导入"
+        return ("导入失败：读不到「\(url.lastPathComponent)」，请确认文件已下载到本机（不是仅 iCloud 占位），或换粘贴/链接导入", [])
     }
     return importSourceData(data, filename: url.lastPathComponent, store: store)
 }
@@ -2540,24 +3093,48 @@ struct SourceManageView: View {
     @State var msg = ""
     @State var showMsg = false
     @State var showClearConfirm = false
+    @State var renameTargetId = ""
+    @State var renameText = ""
+    @State var showRenameAlert = false
     @FocusState var focused: Bool
     func show(_ m: String) { msg = m; showMsg = true }
+    func handleImportResult(_ res: (message: String, addedIds: [String])) {
+        show(res.message)
+        if !res.addedIds.isEmpty {
+            Task { await store.testSources(ids: res.addedIds) }
+        }
+    }
+    var hasFailedSources: Bool {
+        store.sources.contains { $0.enabled && (!$0.isValid || ($0.lastTestStatus?.isFailure == true)) }
+    }
     var body: some View {
         Form {
-            Section("当前书源") {
+            Section("书源概览") {
                 HStack {
-                    Label(store.sourceActive ? store.sourceName : "未导入源",
+                    Label(store.sourceActive ? "已启用 \(store.enabledSources.count) 个书源" : "未启用书源",
                           systemImage: store.sourceActive ? "checkmark.circle.fill" : "doc")
                     Spacer()
-                    Text(store.sourceActive ? "已生效" : "未导入")
-                        .font(.subheadline)
-                        .foregroundStyle(store.sourceActive ? Color.primary : Color.secondary)
+                    Text("共 \(store.sources.count) 个")
+                        .font(.subheadline).foregroundStyle(.secondary)
                 }
-                if !store.sourceActive {
-                    Text(store.sources.isEmpty
-                         ? "尚未导入书源。导入书源后，推荐、搜索和播放才会生效。"
-                         : "尚未选择生效源，点下方列表里的源即可切换生效。")
-                        .font(.caption).foregroundStyle(.secondary)
+                if !store.sources.isEmpty {
+                    HStack(spacing: 12) {
+                        Button {
+                            let ids = store.sources.map(\.id)
+                            Task { await store.testSources(ids: ids) }
+                        } label: {
+                            Label(store.testingSourceIds.isEmpty ? "一键测全部" : "测试中(\(store.testingSourceIds.count))",
+                                  systemImage: "network")
+                        }
+                        .disabled(!store.testingSourceIds.isEmpty)
+                        Spacer()
+                        Button("一键禁用失效源") {
+                            let n = store.disableInvalidSources()
+                            show(n > 0 ? "已禁用 \(n) 个失效书源" : "暂无可禁用的失效源")
+                        }
+                        .disabled(!hasFailedSources)
+                    }
+                    .font(.subheadline)
                 }
             }
             Section("书源列表（\(store.sources.count)）") {
@@ -2565,55 +3142,97 @@ struct SourceManageView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("暂无书源", systemImage: "doc.badge.plus")
                             .foregroundStyle(.secondary)
-                        Text("用下方任意一种方式导入书源，多个源可同时保存，点选随时切换。")
+                        Text("用下方任意一种方式导入书源，已启用的源都会参与推荐和全源搜索。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                ForEach(store.sources) { item in
-                    Button {
-                        dismissKeyboard()
-                        if !item.isValid {
-                            show("源格式不支持：需要 Legado 格式 JSON 书源")
-                        } else if item.id != store.currentSourceId {
-                            store.activateSource(id: item.id)
-                            show("已切换到：\(item.name)，已生效")
-                        }
-                    } label: {
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.name)
-                                    .foregroundStyle(Color.primary)
-                                    .lineLimit(1)
-                                HStack(spacing: 6) {
-                                    Text(item.statusLabel)
-                                    Text(item.importedAt, style: .date)
+                ForEach(store.sortedSources) { item in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 5) {
+                                if item.isPinned {
+                                    Image(systemName: "pin.fill")
+                                        .font(.caption2).foregroundStyle(.secondary)
                                 }
-                                .font(.caption).foregroundStyle(.secondary)
+                                Text(item.displayName)
+                                    .foregroundStyle(item.enabled ? Color.primary : Color.secondary)
+                                    .lineLimit(1)
                             }
-                            Spacer()
-                            if item.id == store.currentSourceId && store.sourceActive {
-                                Label("使用中", systemImage: "checkmark.circle.fill")
-                                    .font(.subheadline)
-                                    .foregroundStyle(Color.primary)
-                            } else if !item.isValid {
-                                Text("格式不支持")
-                                    .font(.subheadline).foregroundStyle(.secondary)
-                            } else {
-                                Text("点选切换")
-                                    .font(.subheadline).foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                Text(item.isValid ? (item.enabled ? "已启用" : "已禁用") : "格式不支持")
+                                if store.testingSourceIds.contains(item.id) {
+                                    Text("测源中…")
+                                } else if let st = item.lastTestStatus {
+                                    Text(st.label)
+                                    if let ms = item.lastTestLatencyMs, ms > 0 {
+                                        Text("\(ms)ms")
+                                    }
+                                    if let dt = item.lastTestedAt {
+                                        Text(dt, style: .time)
+                                    }
+                                }
+                            }
+                            .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if store.testingSourceIds.contains(item.id) {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Button("测试") {
+                                Task { await store.testSources(ids: [item.id]) }
+                            }
+                            .font(.caption).buttonStyle(.bordered)
+                        }
+                        Toggle("", isOn: Binding(
+                            get: { item.enabled },
+                            set: { _ in store.toggleSourceEnabled(id: item.id) }
+                        ))
+                        .labelsHidden()
+                        .disabled(!item.isValid)
+                    }
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        Button {
+                            store.toggleSourcePin(id: item.id)
+                        } label: {
+                            Label(item.isPinned ? "取消置顶" : "置顶",
+                                  systemImage: item.isPinned ? "pin.slash" : "pin")
+                        }
+                        Button {
+                            renameTargetId = item.id
+                            renameText = item.alias ?? item.name
+                            showRenameAlert = true
+                        } label: {
+                            Label("重命名/备注", systemImage: "pencil")
+                        }
+                        Button {
+                            Task { await store.testSources(ids: [item.id]) }
+                        } label: {
+                            Label("测试书源", systemImage: "network")
+                        }
+                        if item.isValid {
+                            Button {
+                                store.toggleSourceEnabled(id: item.id)
+                            } label: {
+                                Label(item.enabled ? "禁用" : "启用",
+                                      systemImage: item.enabled ? "pause.circle" : "checkmark.circle")
                             }
                         }
-                        .contentShape(Rectangle())
+                        Divider()
+                        Button(role: .destructive) {
+                            store.deleteSource(id: item.id)
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
                 .onDelete { offsets in
-                    // 先取 id 再删，避免边删边取下标错位；删当前源自动变为未导入
-                    let ids = offsets.map { store.sources[$0].id }
+                    let sorted = store.sortedSources
+                    let ids = offsets.map { sorted[$0].id }
                     ids.forEach { store.deleteSource(id: $0) }
                 }
                 if !store.sources.isEmpty {
-                    Text("点选源即可切换生效；左滑可删除单个源。")
+                    Text("开关控制是否参与搜索与推荐；长按可置顶、重命名备注或单源测试；左滑可删除。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -2622,7 +3241,7 @@ struct SourceManageView: View {
                     dismissKeyboard()
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     let presented = SourceDocumentPicker.shared.present { url in
-                        show(importSource(url, store: store))
+                        handleImportResult(importSource(url, store: store))
                     }
                     if !presented { show("导入失败：打不开文件选择器，请重试，或用粘贴/链接导入") }
                 } label: {
@@ -2633,7 +3252,7 @@ struct SourceManageView: View {
                 TextEditor(text: $pasteText).frame(height: 110).focused($focused)
                 Button("导入粘贴内容") {
                     dismissKeyboard()
-                    show(importSourceData(Data(pasteText.utf8), filename: "粘贴源", store: store))
+                    handleImportResult(importSourceData(Data(pasteText.utf8), filename: "粘贴源", store: store))
                 }.disabled(pasteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 TextField("https://…/source.json", text: $urlText)
                     .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -2656,9 +3275,14 @@ struct SourceManageView: View {
                 Button("完成") { focused = false; dismissKeyboard() }
             }
         }
-        // 文件选择走 UIKit 文档选择器（SourceDocumentPicker），不再用 .fileImporter，
-        // 避免与这里的 .alert 同层 presentation 冲突导致选择器弹不出/选不了文件。
         .alert(msg, isPresented: $showMsg) { Button("好", role: .cancel) {} }
+        .alert("重命名/备注书源", isPresented: $showRenameAlert) {
+            TextField("输入备注名（留空恢复原名）", text: $renameText)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                store.renameSource(id: renameTargetId, alias: renameText)
+            }
+        }
         .confirmationDialog("清除全部书源？", isPresented: $showClearConfirm, titleVisibility: .visible) {
             Button("清除全部", role: .destructive) {
                 store.clearSource()
@@ -2677,7 +3301,7 @@ struct SourceManageView: View {
         }
         do {
             let (data, _) = try await URLSession.shared.data(from: url)
-            show(importSourceData(data, filename: url.lastPathComponent, store: store))
+            handleImportResult(importSourceData(data, filename: url.lastPathComponent, store: store))
         } catch {
             show("导入失败：下载不了（\(error.localizedDescription)）")
         }
@@ -2699,6 +3323,7 @@ enum TBStyle {
 
 struct BookRow: View {
     let b: Book
+    var sourceLabel: String? = nil
     @AppStorage("fontSizeLevel") var fontSizeLevel = 1 // 设置-字体大小：0小/1标准/2大
     var titleSize: CGFloat { fontSizeLevel == 0 ? 14 : (fontSizeLevel == 2 ? 17 : 15) }
     var subSize: CGFloat { fontSizeLevel == 0 ? 11 : (fontSizeLevel == 2 ? 13 : 12) }
@@ -2727,6 +3352,12 @@ struct BookRow: View {
                             .foregroundStyle(TBStyle.accent)
                             .padding(.horizontal, 7).padding(.vertical, 2)
                             .background(TBStyle.accent.opacity(0.12), in: Capsule())
+                    }
+                    if let sourceLabel, !sourceLabel.isEmpty {
+                        Text(sourceLabel)
+                            .font(.system(size: subSize - 1))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
             }
@@ -2882,19 +3513,58 @@ struct RecommendView: View {
     init(player: Player, store: Store) {
         _player = ObservedObject(wrappedValue: player)
         _store = ObservedObject(wrappedValue: store)
-        // 冷启动首帧直接显示上次缓存书单+分类（按源隔离），后台再静默刷新
-        if let cache = store.cachedRecommend() {
+        // 冷启动首帧直接显示上次缓存书单+分类（按所选书源隔离），后台再静默刷新
+        if let cache = store.cachedRecommend(for: store.recommendSourceId) {
             _books = State(initialValue: cache.books)
             _selectedCategory = State(initialValue: cache.category)
         }
     }
     let hotWords = ["三体", "盗墓笔记", "鬼吹灯", "凡人修仙传", "斗破苍穹", "庆余年", "雪中悍刀行", "诡秘之主"]
-    /// 推荐分类完全来自导入源的 exploreUrl；源里没写分类就只显示搜索
-    var categories: [(String, String)] { store.exploreCategories }
+    /// 推荐分类来自当前所选书源（或全部启用源）
+    var categories: [(String, String)] { store.exploreCategories(for: store.recommendSourceId) }
+    var recommendSourceLabel: String {
+        if store.recommendSourceId.isEmpty { return "全部" }
+        return store.enabledSources.first(where: { $0.id == store.recommendSourceId })?.displayName ?? "全部"
+    }
     var body: some View {
         NavigationStack(path: $navPath) {
             VStack(spacing: 12) {
-                PageTitle(title: "推荐")
+                HStack(alignment: .center) {
+                    PageTitle(title: "推荐")
+                    if store.sourceActive {
+                        Menu {
+                            Button {
+                                switchRecommendSource("")
+                            } label: {
+                                if store.recommendSourceId.isEmpty {
+                                    Label("全部", systemImage: "checkmark")
+                                } else { Text("全部") }
+                            }
+                            Divider()
+                            ForEach(store.enabledSources) { src in
+                                Button {
+                                    switchRecommendSource(src.id)
+                                } label: {
+                                    if store.recommendSourceId == src.id {
+                                        Label(src.displayName, systemImage: "checkmark")
+                                    } else { Text(src.displayName) }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(recommendSourceLabel)
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(Color(.secondarySystemFill), in: Capsule())
+                        }
+                        .padding(.top, 8)
+                    }
+                }
                 if !store.sourceActive {
                     // 未导入源：不加载推荐、不搜索（App 不自带源）
                     Spacer()
@@ -3050,8 +3720,22 @@ struct RecommendView: View {
                 if !msg.isEmpty { Text(msg).font(.caption).foregroundStyle(.secondary) }
                 if loading && books.isEmpty {
                     SkeletonBookList()
+                } else if books.isEmpty {
+                    Spacer()
+                    VStack(spacing: 10) {
+                        Image(systemName: "books.vertical").font(.system(size: 32)).foregroundStyle(.secondary)
+                        Text(msg.isEmpty ? "当前书源暂无推荐内容或已失效，可切换其他书源" : msg)
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(.horizontal, 32)
+                    Spacer()
                 } else {
-                    List(books) { b in NavigationLink(value: RecommendRoute.book(b)) { BookRow(b: b) } }
+                    List(books) { b in
+                        NavigationLink(value: RecommendRoute.book(b)) {
+                            BookRow(b: b, sourceLabel: store.recommendSourceId.isEmpty ? b.sourceName : nil)
+                        }
+                    }
                         .listStyle(.plain)
                         .transition(.opacity)
                         .animation(.spring(response: 0.45, dampingFraction: 0.85), value: books.map { $0.id })
@@ -3080,29 +3764,16 @@ struct RecommendView: View {
                 guard store.sourceActive, let first = categories.first else { return }
                 let target = categories.first(where: { $0.0 == selectedCategory }) ?? first
                 selectedCategory = target.0
-                let key = "\(store.currentSourceId)|\(target.1)"
+                let key = "\(store.recommendSourceId)|\(target.1)"
                 guard didSilentRefreshKey != key else { return }
                 didSilentRefreshKey = key
                 await loadCategory(target.0, target.1)
             }
-            .onChange(of: store.sourceContent) { _, _ in
-                // 导入/切换/清除源：不显示旧源书单；新源有缓存立即显示缓存并静默刷新，
-                // 无缓存才清空走骨架屏加载。
-                msg = ""; suggestions = []; loading = false
-                guard store.sourceActive, let first = categories.first else {
-                    books = []; selectedCategory = ""; return
+            .onChange(of: store.enabledSources.map(\.id)) { _, _ in
+                if !store.recommendSourceId.isEmpty && !store.enabledSources.contains(where: { $0.id == store.recommendSourceId }) {
+                    store.recommendSourceId = ""
                 }
-                if let cache = store.cachedRecommend() {
-                    books = cache.books
-                    selectedCategory = cache.category
-                    didSilentRefreshKey = "\(store.currentSourceId)|\(cache.template)"
-                    Task { await loadCategory(cache.category, cache.template) }
-                } else {
-                    books = []
-                    selectedCategory = first.0
-                    didSilentRefreshKey = "\(store.currentSourceId)|\(first.1)"
-                    Task { await loadCategory(first.0, first.1) }
-                }
+                reloadRecommendForCurrentSource()
             }
             .sheet(isPresented: $showSourceManage) {
                 NavigationStack {
@@ -3146,28 +3817,101 @@ struct RecommendView: View {
         }
         return out
     }
+    func switchRecommendSource(_ id: String) {
+        guard store.recommendSourceId != id else { return }
+        store.recommendSourceId = id
+        reloadRecommendForCurrentSource()
+    }
+    func reloadRecommendForCurrentSource() {
+        msg = ""; suggestions = []; loading = false
+        let cats = categories
+        guard store.sourceActive, let first = cats.first else {
+            books = []; selectedCategory = ""
+            if store.sourceActive { msg = "当前书源暂无推荐分类，可直接搜索书名" }
+            return
+        }
+        let sid = store.recommendSourceId
+        if let cache = store.cachedRecommend(for: sid) {
+            books = cache.books
+            selectedCategory = cats.contains(where: { $0.0 == cache.category }) ? cache.category : first.0
+            let tpl = cats.first(where: { $0.0 == selectedCategory })?.1 ?? first.1
+            didSilentRefreshKey = "\(sid)|\(tpl)"
+            Task { await loadCategory(selectedCategory, tpl) }
+        } else {
+            books = []
+            selectedCategory = first.0
+            didSilentRefreshKey = "\(sid)|\(first.1)"
+            Task { await loadCategory(first.0, first.1) }
+        }
+    }
     func loadCategory(_ category: String, _ template: String) async {
         guard store.sourceActive else { return } // 未导入源不请求接口
-        let sourceId = store.currentSourceId
+        let sourceId = store.recommendSourceId
         let silent = !books.isEmpty // 已有缓存/书单时静默刷新：不闪骨架屏、不清空
         if !silent { loading = true }
-        let list = await fetchExploreBooks(template: template)
+        let list: [Book]?
+        if sourceId.isEmpty {
+            // 「全部」模式：并发限流 10，每源最多取 8 条，谁先返回谁先上屏，不空白死等
+            let targets = store.enabledSources
+            var merged: [Book] = []
+            var seenKeys = Set<String>()
+            await withTaskGroup(of: [Book].self) { group in
+                var iter = targets.makeIterator()
+                func enqueue(_ item: SourceItem) {
+                    let tpl = LegadoSource.parse(item.content)?.explore.first(where: { $0.0 == category })?.1
+                        ?? LegadoSource.parse(item.content)?.explore.first?.1
+                    guard let tpl else { return }
+                    group.addTask {
+                        let res = await fetchExploreBooks(template: tpl, sourceItem: item) ?? []
+                        return Array(res.prefix(8))
+                    }
+                }
+                for _ in 0..<SearchConfig.maxConcurrentSourceRequests {
+                    guard let item = iter.next() else { break }
+                    enqueue(item)
+                }
+                while let batch = await group.next() {
+                    guard store.recommendSourceId == sourceId, selectedCategory == category else {
+                        group.cancelAll()
+                        if !silent { loading = false }
+                        return
+                    }
+                    var added = false
+                    for b in batch {
+                        let t = b.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let a = b.author.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let k = (!t.isEmpty && !a.isEmpty) ? "\(t)|\(a)" : "\(b.sourceId ?? "")|\(b.id)"
+                        if seenKeys.insert(k).inserted {
+                            merged.append(b)
+                            added = true
+                        }
+                    }
+                    if added && !silent {
+                        books = merged
+                    }
+                    if let next = iter.next() { enqueue(next) }
+                }
+            }
+            list = merged
+        } else if let src = store.enabledSources.first(where: { $0.id == sourceId }) {
+            list = await fetchExploreBooks(template: template, sourceItem: src)
+        } else {
+            list = nil
+        }
         // 请求期间切了源/分类：旧结果直接丢弃，避免串源覆盖
-        guard store.currentSourceId == sourceId, selectedCategory == category else {
+        guard store.recommendSourceId == sourceId, selectedCategory == category else {
             if !silent { loading = false }
             return
         }
         if let list {
             if !list.isEmpty || !silent {
                 books = list
-                msg = books.isEmpty ? "暂无书单" : ""
-                store.saveRecommendCache(category: category, template: template, books: list)
+                msg = books.isEmpty ? "当前书源暂无推荐内容或已失效，可切换其他书源" : ""
+                store.saveRecommendCache(for: sourceId, category: category, template: template, books: list)
             }
-            // 静默刷新拿到空列表时保留缓存书单，不闪空白
         } else if !silent {
-            msg = "加载失败，检查网络"
+            msg = "加载失败，检查网络或切换书源"
         }
-        // 静默刷新失败保留缓存书单，不报错打扰
         loading = false
     }
     /// 搜索统一入口：记录历史后跳转二级「搜索结果」页，推荐列表/分类保持原样
@@ -3190,10 +3934,14 @@ struct SearchResultsView: View {
     @ObservedObject var player: Player
     @ObservedObject var store: Store
     @State var keyword = ""
-    @State var results: [Book] = []
+    @State var groups: [SearchBookGroup] = []
     @State var msg = ""
     @State var loading = false
     @State var searchedKeyword = ""
+    @State var pendingGroup: SearchBookGroup? = nil
+    @State var pickedBook: Book? = nil
+    @State var searchTask: Task<Void, Never>? = nil
+    @State var searchGen: Int = 0
     @FocusState var searchFocused: Bool
     var body: some View {
         VStack(spacing: 12) {
@@ -3207,7 +3955,7 @@ struct SearchResultsView: View {
                         .tint(.primary)
                         .focused($searchFocused)
                         .submitLabel(.search)
-                        .onSubmit { Task { await runSearch() } }
+                        .onSubmit { startRunSearch() }
                     if !keyword.isEmpty {
                         Button { keyword = "" } label: {
                             Image(systemName: "xmark.circle.fill")
@@ -3219,7 +3967,7 @@ struct SearchResultsView: View {
                 .background(.ultraThinMaterial, in: Capsule())
                 .overlay(Capsule().stroke(searchFocused ? Color.primary.opacity(0.35) : Color.primary.opacity(0.08),
                                           lineWidth: searchFocused ? 1.2 : 0.7))
-                Button { Task { await runSearch() } } label: {
+                Button { startRunSearch() } label: {
                     Text("搜索").font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(TBStyle.onAccent).lineLimit(1)
                         .padding(.horizontal, 20).frame(height: 44)
@@ -3230,12 +3978,17 @@ struct SearchResultsView: View {
             }
             HStack {
                 Text("「\(searchedKeyword)」").font(.headline).lineLimit(1)
-                if !loading { Text("\(results.count) 本").font(.subheadline).foregroundStyle(.secondary) }
+                if loading {
+                    ProgressView().controlSize(.small)
+                }
+                if !groups.isEmpty || !loading {
+                    Text("\(groups.count) 本").font(.subheadline).foregroundStyle(.secondary)
+                }
                 Spacer()
             }
-            if loading && results.isEmpty {
+            if loading && groups.isEmpty {
                 SkeletonBookList()
-            } else if results.isEmpty {
+            } else if groups.isEmpty {
                 Spacer()
                 VStack(spacing: 10) {
                     Image(systemName: "magnifyingglass").font(.system(size: 34)).foregroundStyle(.secondary)
@@ -3244,35 +3997,122 @@ struct SearchResultsView: View {
                 }
                 Spacer()
             } else {
-                List(results) { b in NavigationLink(value: RecommendRoute.book(b)) { BookRow(b: b) } }
-                    .listStyle(.plain)
-                    .scrollDismissesKeyboard(.interactively)
+                List(groups) { g in
+                    if g.variants.count == 1 {
+                        NavigationLink(value: RecommendRoute.book(g.variants[0])) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                BookRow(b: g.primary)
+                                Text("来源：\(g.sourceNames.joined(separator: " · "))")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .padding(.leading, 68)
+                            }
+                        }
+                    } else {
+                        Button {
+                            pendingGroup = g
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                BookRow(b: g.primary)
+                                Text("来源：\(g.sourceNames.joined(separator: " · "))（\(g.variants.count) 个源）")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .padding(.leading, 68)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .listStyle(.plain)
+                .scrollDismissesKeyboard(.interactively)
             }
         }
         .padding(.horizontal, 16).padding(.bottom, 16)
         .navigationTitle("搜索结果")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(item: $pickedBook) { b in
+            ChapterView(book: b, player: player, store: store)
+        }
+        .confirmationDialog(
+            "选择书源",
+            isPresented: Binding(
+                get: { pendingGroup != nil },
+                set: { if !$0 { pendingGroup = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let g = pendingGroup {
+                ForEach(g.variants.indices, id: \.self) { idx in
+                    let variant = g.variants[idx]
+                    let sName = variant.sourceName ?? "书源 \(idx + 1)"
+                    Button(sName) {
+                        pendingGroup = nil
+                        pickedBook = variant
+                    }
+                }
+            }
+            Button("取消", role: .cancel) { pendingGroup = nil }
+        } message: {
+            Text(pendingGroup?.primary.title ?? "")
+        }
         .task {
             if keyword.isEmpty { keyword = initialKeyword }
-            if searchedKeyword.isEmpty { await runSearch() }
+            if searchedKeyword.isEmpty { startRunSearch() }
         }
+        .onDisappear { searchTask?.cancel() }
     }
-    func runSearch() async {
+    func startRunSearch() {
+        searchTask?.cancel()
+        searchGen += 1
+        let gen = searchGen
+        searchTask = Task { await runSearch(gen: gen) }
+    }
+    func runSearch(gen: Int) async {
         guard store.sourceActive else { return }
         let kw = keyword.trimmingCharacters(in: .whitespaces)
         guard !kw.isEmpty else { return }
         searchFocused = false; dismissKeyboard()
         store.addSearch(kw)
         searchedKeyword = kw
+        groups = []
         loading = true; msg = ""
-        if let list = await fetchSearchBooks(keyword: kw) {
-            results = list
-            msg = list.isEmpty ? "没搜到，换个书名试试" : ""
-        } else {
-            results = []
-            msg = "搜索失败，检查网络"
+        var succeededCount = 0
+        var failedCount = 0
+        await store.searchAllEnabledSources(keyword: kw) { sourceItem, batch in
+            guard !Task.isCancelled, searchGen == gen, searchedKeyword == kw else { return }
+            guard let batch else {
+                failedCount += 1
+                return
+            }
+            succeededCount += 1
+            for b in batch {
+                let normTitle = b.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let normAuthor = b.author.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                // 保守合并：书名和作者都非空且相同时才合并，避免不同书误合并
+                let key = (!normTitle.isEmpty && !normAuthor.isEmpty)
+                    ? "\(normTitle)|\(normAuthor)"
+                    : "\(b.sourceId ?? sourceItem.id)|\(b.id)"
+                if let idx = groups.firstIndex(where: { $0.id == key }) {
+                    if !groups[idx].variants.contains(where: { $0.sourceId == b.sourceId && $0.id == b.id }) {
+                        groups[idx].variants.append(b)
+                    }
+                    let sName = b.sourceName ?? sourceItem.displayName
+                    if !groups[idx].sourceNames.contains(sName) {
+                        groups[idx].sourceNames.append(sName)
+                    }
+                } else {
+                    let sName = b.sourceName ?? sourceItem.displayName
+                    groups.append(SearchBookGroup(id: key, primary: b, variants: [b], sourceNames: [sName]))
+                }
+            }
         }
-        loading = false
+        if !Task.isCancelled && searchGen == gen {
+            loading = false
+            if groups.isEmpty {
+                msg = (succeededCount == 0 && failedCount > 0) ? "搜索失败，检查网络或书源" : "没搜到，换个书名试试"
+            } else {
+                msg = ""
+            }
+        }
     }
 }
 
@@ -3545,7 +4385,7 @@ struct ChapterView: View {
                             .padding(.horizontal, 8).padding(.vertical, 3)
                             .background(TBStyle.accent.opacity(0.12), in: Capsule())
                         HStack(spacing: 10) {
-                            Button(store.shelf.contains(where: { $0.id == book.id }) ? "已在书架" : "加入书架") {
+                            Button(store.isOnShelf(book) ? "已在书架" : "加入书架") {
                                 store.toggleShelf(effectiveBook)
                             }
                             .buttonStyle(.borderedProminent).tint(TBStyle.accent).foregroundStyle(TBStyle.onAccent)
@@ -3641,6 +4481,32 @@ struct ShelfView: View {
         NavigationStack {
             VStack(spacing: 12) {
             PageTitle(title: "书架").padding(.horizontal, 16)
+            if store.sourceActive, let recent = store.history.first {
+                Button {
+                    if player.book?.id == recent.book.id {
+                        player.toggle()
+                    } else {
+                        player.resumeHistory(recent)
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "play.circle.fill")
+                            .foregroundStyle(TBStyle.accent)
+                        Text("继续听：\(recent.book.title) · \(recent.chapterTitle)")
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 16)
+            }
             if !store.sourceActive && !store.shelf.isEmpty {
                 Text("尚未导入书源，导入书源后才能播放")
                     .font(.caption).foregroundStyle(.secondary)
@@ -3800,13 +4666,6 @@ struct SettingsView: View {
                     Text("1.25×").tag(1.25)
                     Text("1.5×").tag(1.5)
                     Text("2×").tag(2.0)
-                }
-                Picker("定时关闭默认时长", selection: $store.defaultSleep) {
-                    Text("关闭").tag(0)
-                    Text("15 分钟").tag(15)
-                    Text("30 分钟").tag(30)
-                    Text("60 分钟").tag(60)
-                    Text("本集结束").tag(-1)
                 }
                 Toggle("耳机断开自动暂停", isOn: $store.pauseOnHeadphoneDisconnect).tint(.green)
                 Toggle("锁屏显示集数", isOn: $store.showEpisodeInNowPlaying).tint(.green)
@@ -4129,7 +4988,7 @@ struct MineView: View {
                     VStack(spacing: 0) {
                         NavigationLink { SourceManageView(store: store) } label: {
                             row("doc.text.fill", "书源管理",
-                                store.sourceActive ? "\(store.sourceName) · 已生效" : "未导入")
+                                store.sourceActive ? "\(store.enabledSources.count) 个已启用" : "未导入")
                         }
                         Divider().padding(.leading, 60)
                         NavigationLink {
@@ -4284,6 +5143,7 @@ struct MiniPlayerBar: View {
 // MARK: - Root
 
 struct RootView: View {
+    @Environment(\.scenePhase) var scenePhase
     @StateObject var player = Player.shared
     @StateObject var store = Store.shared
     @State var showPlayer = false
@@ -4326,17 +5186,21 @@ struct RootView: View {
             if active {
                 player.restoreFromStore()
             } else {
-                // 清除/删除当前源立即失效：停播、关播放页、隐藏迷你条
+                // 清除/禁用全部书源立即失效：停播、关播放页、隐藏迷你条
                 showPlayer = false
                 player.stopAndClear()
             }
         }
-        .onChange(of: store.sourceContent) { oldContent, newContent in
-            // 多源切换（生效源换成另一个源）：正在播放先停播并隐藏迷你条，避免串源；
-            // 首次导入时无播放内容不受影响，续播记录保留在书架/历史里。
-            if !oldContent.isEmpty, oldContent != newContent, player.hasContent {
+        .onChange(of: store.sources) { _, _ in
+            // 删除/禁用单个源时，若当前正在播放的书属于该源则保守停播
+            if player.hasContent, let b = player.book, store.source(for: b) == nil {
                 showPlayer = false
                 player.stopAndClear()
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                player.refreshSleepCountdown()
             }
         }
     }
@@ -4360,6 +5224,9 @@ struct PlayerView: View {
     @State var outputIsHeadphones = false
     @State var showCustomSleep = false
     @State var customSleepText = ""
+    @State var alternateBooks: [Book] = []
+    @State var showSwitchSourceDialog = false
+    @State var searchingAlternates = false
     /// 当前音频输出设备名，路由变化时刷新；照 Apple Music 左下角：
     /// 本机扬声器显示手机图标 +「iPhone」，外接耳机/蓝牙显示耳机图标 + 设备名
     func refreshOutputName() {
@@ -4380,29 +5247,28 @@ struct PlayerView: View {
         let s = Int(max(0, t))
         return String(format: "%d:%02d", s / 60, s % 60)
     }
+    var sleepCountdownText: String {
+        let s = max(0, player.sleepRemainingSeconds)
+        if s >= 3600 {
+            return String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+        }
+        return String(format: "%02d:%02d", s / 60, s % 60)
+    }
     var sleepLabel: String {
         if player.sleepMinutes == 0 { return "定时" }
-        if player.sleepMinutes == -1 { return "本集结束" }
-        // 仅用于无障碍朗读的剩余分钟（界面上不显示文字）
-        if let fire = player.sleepTimer?.fireDate {
-            let remain = max(1, Int(ceil(fire.timeIntervalSinceNow / 60)))
-            return "\(remain)分钟"
-        }
-        return "\(player.sleepMinutes)分钟"
+        if player.sleepMinutes == -1 { return "本章播完" }
+        let remain = max(1, Int(ceil(Double(player.sleepRemainingSeconds) / 60.0)))
+        return "\(remain)分钟"
     }
-    /// 定时时长名称（二级菜单/默认快捷项共用）
+    /// 定时时长名称（二级菜单共用）
     func sleepName(_ minutes: Int) -> String {
-        minutes == -1 ? "本集结束" : "\(minutes) 分钟"
+        minutes == -1 ? "本章播完（超2小时按2小时）" : "\(minutes) 分钟"
     }
     /// 一级菜单顶部只读状态行
     var sleepStatusText: String {
         if player.sleepMinutes == 0 { return "定时未开启" }
-        if player.sleepMinutes == -1 { return "定时：本集结束" }
-        if let fire = player.sleepTimer?.fireDate {
-            let remain = max(1, Int(ceil(fire.timeIntervalSinceNow / 60)))
-            return "定时：剩余 \(remain) 分钟"
-        }
-        return "定时：\(player.sleepMinutes) 分钟"
+        if player.sleepMinutes == -1 { return "定时：本章播完（\(sleepCountdownText)）" }
+        return "定时：剩余 \(sleepCountdownText)"
     }
     /// 自定义定时输入校验：1-600 分钟
     var customSleepMinutes: Int? {
@@ -4521,7 +5387,7 @@ struct PlayerView: View {
                                 Label("分享", systemImage: "square.and.arrow.up")
                             }
                             Button { store.toggleShelf(book) } label: {
-                                Label(store.shelf.contains(where: { $0.id == book.id }) ? "移出书架" : "加入书架",
+                                Label(store.isOnShelf(book) ? "移出书架" : "加入书架",
                                       systemImage: "books.vertical")
                             }
                         } label: {
@@ -4632,34 +5498,24 @@ struct PlayerView: View {
                     Spacer(minLength: 8)
                     // 右下：只留定时、选集两个纯小图标靠右对齐（倍速/下载已集成到标题旁 … 更多菜单）
                     HStack(alignment: .center, spacing: 0) {
-                        // 定时二级菜单：点按弹出（一级状态/默认快捷/关闭，二级选时长）
+                        // 定时二级菜单：点按弹出（状态、10/15/30分钟、自定义、本章播完、关闭定时）
                         Menu {
                             Button {} label: { Text(sleepStatusText) }
                                 .disabled(true)
-                            if store.defaultSleep != 0 {
-                                Button { player.setSleep(store.defaultSleep) } label: {
-                                    if player.sleepMinutes == store.defaultSleep {
-                                        Label("按默认时长开启（\(sleepName(store.defaultSleep))）",
-                                              systemImage: "checkmark")
-                                    } else {
-                                        Text("按默认时长开启（\(sleepName(store.defaultSleep))）")
-                                    }
-                                }
-                            }
                             Menu {
+                                sleepOptionButton(10)
                                 sleepOptionButton(15)
                                 sleepOptionButton(30)
-                                sleepOptionButton(60)
                                 sleepOptionButton(-1)
                                 Button {
                                     // 当前是自定义时长时预填，方便改；菜单收起后再弹输入框，避免弹窗被菜单吞掉
-                                    customSleepText = (player.sleepMinutes > 0 && ![15, 30, 60].contains(player.sleepMinutes))
+                                    customSleepText = (player.sleepMinutes > 0 && ![10, 15, 30].contains(player.sleepMinutes))
                                         ? "\(player.sleepMinutes)" : ""
                                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                                         showCustomSleep = true
                                     }
                                 } label: {
-                                    if player.sleepMinutes > 0 && ![15, 30, 60].contains(player.sleepMinutes) {
+                                    if player.sleepMinutes > 0 && ![10, 15, 30].contains(player.sleepMinutes) {
                                         Label("自定义（\(player.sleepMinutes) 分钟）…", systemImage: "checkmark")
                                     } else {
                                         Label("自定义…", systemImage: "pencil")
@@ -4676,6 +5532,14 @@ struct PlayerView: View {
                         } label: {
                             bottomIcon(player.sleepMinutes != 0 ? "moon.zzz.fill" : "moon.zzz",
                                        active: player.sleepMinutes != 0)
+                                .overlay(alignment: .bottom) {
+                                    if player.sleepMinutes != 0 && player.sleepRemainingSeconds > 0 {
+                                        Text(sleepCountdownText)
+                                            .font(.system(size: 10, weight: .medium).monospacedDigit())
+                                            .foregroundStyle(.white.opacity(0.9))
+                                            .offset(y: 10)
+                                    }
+                                }
                         }
                         .accessibilityLabel("睡眠定时，\(sleepLabel)")
                         Button { withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) { showChapters = true } } label: {
@@ -4688,10 +5552,15 @@ struct PlayerView: View {
                 }
                 // 音量条紧贴底部功能键，只留 6pt 小间距
                 .padding(.top, 6)
-                // 下载提示浮在底部行上方显示，不占布局高度
+                // 下载/定时提示浮在底部行上方显示，不占布局高度
                 .overlay(alignment: .top) {
                     if !player.downloadMsg.isEmpty {
                         Text(player.downloadMsg)
+                            .font(.caption).foregroundStyle(.white.opacity(0.6))
+                            .offset(y: -18)
+                            .transition(.opacity)
+                    } else if !player.sleepHint.isEmpty {
+                        Text(player.sleepHint)
                             .font(.caption).foregroundStyle(.white.opacity(0.6))
                             .offset(y: -18)
                             .transition(.opacity)
@@ -4807,5 +5676,47 @@ struct PlayerView: View {
         } message: {
             Text("输入 1-600 分钟，到时自动暂停播放。")
         }
+        .alert("播放失败", isPresented: Binding(
+            get: { !player.playError.isEmpty },
+            set: { if !$0 { player.playError = "" } }
+        )) {
+            Button("重试") {
+                player.playError = ""
+                Task { await player.load() }
+            }
+            Button("换源播放") {
+                player.playError = ""
+                Task { await findAlternateSources() }
+            }
+            Button("取消", role: .cancel) { player.playError = "" }
+        } message: {
+            Text(player.playError)
+        }
+        .confirmationDialog("选择其他书源", isPresented: $showSwitchSourceDialog, titleVisibility: .visible) {
+            ForEach(alternateBooks) { alt in
+                Button(alt.sourceName ?? "其他书源") {
+                    player.switchBookSource(to: alt)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(alternateBooks.isEmpty ? "未找到其他可用书源" : "选择要切换的书源")
+        }
+    }
+    @MainActor
+    func findAlternateSources() async {
+        guard let currentBook = player.book, !searchingAlternates else { return }
+        searchingAlternates = true
+        var found: [Book] = []
+        await store.searchAllEnabledSources(keyword: currentBook.title) { _, batch in
+            for b in batch where store.isSameBook(b, currentBook) && b.sourceId != currentBook.sourceId {
+                if !found.contains(where: { $0.sourceId == b.sourceId }) {
+                    found.append(b)
+                }
+            }
+        }
+        searchingAlternates = false
+        alternateBooks = found
+        showSwitchSourceDialog = true
     }
 }
